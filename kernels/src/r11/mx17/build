@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/mx17"
+cmp -s ../../engine/linear/libmx.so ../../vr16/vllm/model_executor/kernels/linear/mxfp8/libmx.so
+nice -n 16 /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_89 --shared -Xcompiler=-fPIC -Xptxas=-v pre.cu -o libpre17.so
+sha256sum libpre17.so

@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/heat"
+python3 make.py
+python3 benchgen.py
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+weights=../../vr15/vllm/model_executor
+proj=$weights/kernels/linear/mxfp8/libmx.so
+gate=$weights/layers/fused_moe/router/libdirect.so
+flags=(-arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion --threads 2)
+nice -n 16 "$nv" "${flags[@]}" -Xcompiler=-fPIC -c warm.cu -o warm.o
+nice -n 16 "$nv" "${flags[@]}" --shared -Xcompiler=-fPIC warm.o "$src/wavecpu.o" -o libwarm16.so -lpthread
+nice -n 16 "$nv" "${flags[@]}" bench.cu warm.o "$src/wavecpu.o" "$proj" "$gate" -o trial -lpthread
+sha256sum libwarm16.so trial

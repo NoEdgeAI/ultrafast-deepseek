@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/fusion"
+E=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+"$nv" -arch=sm_89 -O3 -std=c++17 -I"$E" -Xcompiler=-fPIC -c joint.cu -o joint.o
+"$nv" -arch=sm_89 --shared joint.o "$E/wavecpu.o" -o libjoint.so -lpthread
+"$nv" -arch=sm_89 -O3 -std=c++17 -I"$E" joint_test.cu joint.o "$E/wavecpu.o" -o joint_test -lpthread

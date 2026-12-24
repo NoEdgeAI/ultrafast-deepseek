@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Compiled CUDA / C++ artifacts
+*.so
+*.o
+*.a
+*.cubin
+*.ptx
+build/
+ext/
+kernels/build/
+
+# Model weights & runtime state (never commit)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.i32
+*.mode
+*.secret
+*.log
+*.pid
+*.jsonl
+runtime/
+models/
+logs/
+profiles/
+diagnostics/
+
+# Local env & secrets
+.env
+.env.*
+env.generated
+.DS_Store

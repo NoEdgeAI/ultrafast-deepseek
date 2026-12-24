@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/vocab"
+python3 runtime.py
+nice -n 17 /usr/local/cuda/bin/nvcc -O3 -std=c++17 -I../mat -arch=sm_89 -Xcompiler=-fPIC --shared -Xptxas=-v runtime.cu -o libh15.so
+sha256sum libh15.so

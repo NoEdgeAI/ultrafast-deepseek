@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/gather"
+python3 make.py
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+flags=(-arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion --threads 2)
+nice -n 14 "$nv" "${flags[@]}" -Xcompiler=-fPIC -c overlap.cu -o overlap.o
+nice -n 14 "$nv" -arch=sm_89 --shared overlap.o "$src/wavecpu.o" -o libpeer.so -lpthread
+nice -n 14 "$nv" "${flags[@]}" trial.cu overlap.o "$src/wavecpu.o" -o trial -lpthread
+sha256sum trial libpeer.so

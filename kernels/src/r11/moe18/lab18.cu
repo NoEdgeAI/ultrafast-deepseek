@@ -1,0 +1,103 @@
+#include "lab18.cuh"
+#include <cuda_fp8.h>
+using namespace MARLIN_NAMESPACE_NAME;
+using bf=__nv_bfloat16;
+
+#define SELECT(U,M) Laboratory18<U,M,1125899906909960l,562949953487106l,1125899906909960l,2814749767106568l,128,1,8,4,true,4,2,false>
+#define FIRE(U,M) case (10*U+M): SELECT(U,M)<<<384,128,32768,stream>>>((const int4*)x,(const int4*)w,(int4*)y,(int4*)tmp,nullptr,nullptr,(const int4*)sc,nullptr,nullptr,nullptr,sorted,exp,pad,route,one,false,k/32,m,n,k,locks,false,false,true);break
+extern "C" int gemm(const void*x,const void*w,const void*sc,void*y,void*tmp,int*locks,
+        const int* sorted,const int*exp,const int*pad,const float*route,
+        int m,int n,int k,int one,int mode,cudaStream_t stream){
+
+    bool down=mode%10==1;
+    if(!sorted||!exp||!pad||((uintptr_t)sorted&7)||!locks||!x||!w||!sc||!y||!tmp||!route)return -2;
+    if(m<=0||m>(down?48:8)||one!=(down?1:6)||n!=(down?5120:640)||k!=(down?320:5120))return -1;
+    switch(mode){
+      FIRE(1,1);FIRE(1,5);FIRE(2,1);FIRE(2,5);
+      FIRE(3,1);FIRE(3,5);FIRE(4,1);FIRE(4,5);
+      default:return -3;
+    }
+    return int(cudaPeekAtLastError());
+}
+__device__ __forceinline__ void do_group8(const int* __restrict__ route,int* __restrict__ indices,
+    int* __restrict__ experts,int* __restrict__ count,int n){
+    int t=threadIdx.x,idx=t%32,warp=t/32;
+    __shared__ unsigned mask[12];
+    __shared__ unsigned occ[384][2];
+    if(t<12)mask[t]=0;
+    for(int i=t;i<384;i+=blockDim.x){occ[i][0]=0;occ[i][1]=0;}
+
+
+    __syncthreads();
+    int id=t<n?route[t]:-1;
+    if(id>=0&&id<384){
+        atomicOr(mask+(id>>5),1u<<(id&31));
+        atomicOr(&occ[id][warp],1u<<idx);
+    }
+    __syncthreads();
+    if(t>=64)return;
+    // Warp-wide exclusive rank of each expert in ascending order.
+    int v=idx<12?__popc(mask[idx]):0;
+    #pragma unroll
+    for(int d=1;d<16;d*=2){
+        int y=__shfl_up_sync(0xffffffffu,v,d);
+        if(idx>=d)v+=y;
+    }
+    if(t==11)*count=v*8;
+    int start=__shfl_sync(0xffffffffu,v,max((id>>5)-1,0));
+    if(t<n&&id>=0&&id<384){
+        int y=(id<32?0:start)+__popc(mask[id>>5]&((1u<<(id&31))-1u));
+        int k=(warp?__popc(occ[id][0]):0)+__popc(occ[id][warp]&((1u<<idx)-1u));
+        if(k==0){
+            using Bits=unsigned long long;
+            Bits live=Bits(occ[id][0])|(Bits(occ[id][1])<<32);
+            int rows=__popcll(live);
+            Bits word=0x041041041041ULL*unsigned(n);
+            #pragma unroll 1
+            for(int j=0;j<rows&&j<8;j++){
+                unsigned v=__ffsll(live)-1;
+                word^=Bits(unsigned(n)^v)<<(6*j);
+                live&=live-1;
+            }
+            word|=Bits(unsigned(id))<<48;
+            word|=Bits(unsigned(rows))<<57;
+            reinterpret_cast<Bits*>(indices)[y]=word;
+        }
+    }
+}
+__device__ __forceinline__ uint4 convert_qdq(uint4 v) {
+    unsigned peak=0;
+    #pragma unroll
+    for(int i=0;i<8;i++)peak=max(peak,(unsigned)reinterpret_cast<unsigned short*>(&v)[i]&32767u);
+    peak=max(peak,__shfl_xor_sync(~0u,peak,1));
+    peak=max(peak,__shfl_xor_sync(~0u,peak,2));
+    int se=max(105,int(peak>>7)-8+int((peak&127)>96));
+    float inverse=__int_as_float((254-se)<<23);
+    float scale=__int_as_float(se<<23);
+    uint4 out;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        auto pair=__bfloat1622float2(reinterpret_cast<__nv_bfloat162*>(&v)[j]);
+        pair.x*=inverse;pair.y*=inverse;
+        auto packed=__nv_cvt_float2_to_fp8x2(pair,__NV_SATFINITE,__NV_E4M3);
+        __half2 h=__nv_cvt_fp8x2_to_halfraw2(packed,__NV_E4M3);
+        auto deq=__half22float2(h);
+        reinterpret_cast<__nv_bfloat162*>(&out)[j]=__floats2bfloat162_rn(deq.x*scale,deq.y*scale);
+    }
+    return out;
+}
+__global__ void quant_group8(const int* r,int* ids,int* experts,int* count,int n,
+                         const uint4* x,uint4* dst,int vectors){
+    if(blockIdx.x==0){
+        do_group8(r,ids,experts,count,n);
+    }else{
+        int index=(blockIdx.x-1)*blockDim.x+threadIdx.x;
+        if(index<vectors)dst[index]=convert_qdq(x[index]);
+    }
+}
+extern "C" int init18(const int* r,int* ids,int* experts,int* count,const void*x,void*y,int m,int threads,cudaStream_t stream){
+    if(!ids||((uintptr_t)ids&7u)||m<1||m>8||threads<64||threads%32||threads>512)return -1;
+    int n=m*640;
+    quant_group8<<<1+(n+threads-1)/threads,threads,0,stream>>>(r,ids,experts,count,m*6,(const uint4*)x,(uint4*)y,n);
+    return int(cudaPeekAtLastError());
+}

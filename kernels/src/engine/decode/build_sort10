@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+umask 077
+/usr/local/cuda/bin/nvcc -arch=sm_89 -std=c++17 -O3 -Xcompiler=-fPIC -Xptxas -v --shared localorder10.cu -o liborder10.so

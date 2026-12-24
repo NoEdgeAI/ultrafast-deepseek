@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/history18"
+umask 077
+python3 generate.py
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+opts=(-arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion -I../pins --threads 2 --ptxas-options=-v -Xcompiler=-fPIC)
+nice -n 17 "$nv" "${opts[@]}" -c pending.cu -o pending.o
+nice -n 17 "$nv" "${opts[@]}" -c traffic.cu -o traffic.o
+nice -n 17 "$nv" "${opts[@]}" --shared pending.o traffic.o "$src/wavecpu.o" -o librecent.next.so -lpthread
+mv -T librecent.next.so librecent.so
+sha256sum librecent.so

@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+umask 077
+cd "$(dirname "$0")"
+cp "${ULTRAFAST_VLLM_BUILD:-$PWD}/morrow.cuh" base.cuh
+g++ -fPIC -O3 -std=c++17 -c -march=${CPU_ARCH:-native} wave.cpp -o wavecpu.o
+/usr/local/cuda/bin/nvcc -arch=sm_89 --threads 3 -O3 -Xcompiler=-fPIC -std=c++17 -c wave.cu -o wave.o
+/usr/local/cuda/bin/nvcc -arch=sm_89 --shared wave.o wavecpu.o -o libwave.so -lpthread
+/usr/local/cuda/bin/nvcc -arch=sm_89 -O3 -std=c++17 test_wave.cu wave.o wavecpu.o -o test_wave -lpthread

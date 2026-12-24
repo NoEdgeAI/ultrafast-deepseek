@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+/usr/local/cuda/bin/nvcc -arch=sm_89 --threads 3 -std=c++17 -O3 --shared -Xcompiler=-fPIC --ptxas-options=-v projection.cu -o libproj.so

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/hot18"
+umask 077
+nice -n 16 /usr/local/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_89 --shared -Xcompiler=-fPIC --ptxas-options=-v window.cu -o libwindow.next.so
+mv -T libwindow.next.so libwindow.so
+sha256sum libwindow.so

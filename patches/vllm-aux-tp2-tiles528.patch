@@ -1,0 +1,2442 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1550,17 +1550,10 @@
+ 
+ # For CUDA and HIP builds also build the triton_kernels external package.
+ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+-    include(cmake/external_projects/triton_kernels.cmake)
+ endif()
+ 
+ # For CUDA we also build and ship some external projects.
+ if (VLLM_GPU_LANG STREQUAL "CUDA")
+-    include(cmake/external_projects/deepgemm.cmake)
+-    include(cmake/external_projects/fmha_sm100.cmake)
+-    include(cmake/external_projects/flashmla.cmake)
+-    include(cmake/external_projects/flashkda.cmake)
+-    include(cmake/external_projects/qutlass.cmake)
+-    include(cmake/external_projects/tml_fa4.cmake)
+ 
+     # vllm-flash-attn should be last as it overwrites some CMake functions
+     include(cmake/external_projects/vllm_flash_attn.cmake)
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -1435,6 +1435,13 @@
+                         self.num_speculative_tokens = n_predict
+                     elif (
+                         not is_deepseek_v4_dspark
++                        # V4.1 DSpark runs a parallel draft block, not a stack
++                        # of MTP modules. Test K=7, 8 or 9 while keeping target verification.
++                        and not (
++                            self.method == "dspark"
++                            and "DSparkV41DraftModel" in self.draft_model_config.architectures
++                            and self.num_speculative_tokens in (7, 8, 9)
++                        )
+                         and self.num_speculative_tokens > n_predict
+                         and self.num_speculative_tokens % n_predict != 0
+                     ):
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -102,6 +102,32 @@
+             if is_symmetric_memory_enabled():
+                 register_nccl_symmetric_ops(self.pynccl_comm)
+ 
++        import os
++        self.ds1214_host_ar = None
++        if (os.environ.get("DS1214_HOST_AR") == "1"
++            and unique_name.startswith("tp:") and self.world_size == 8):
++            from vllm_sm80.distributed.host_shm_all_reduce import HostShmAllreduce
++            self.ds1214_host_ar = HostShmAllreduce(self.cpu_group, self.device, max_size=131072)
++            if not self.ds1214_host_ar.disabled:
++                logger.info("p102: enabled FP32 host reduction with DMA for %s", unique_name)
++        self._lab_peer=None
++        if (os.environ.get("P102_TP2_LAB")=="YES" and os.environ.get("P102_PAIR")=="1"
++                and self.world_size==2 and unique_name.startswith("tp:")):
++            from .p102_pair import Pair
++            with torch.cuda.device(self.device):
++                self._lab_peer=Pair(self.cpu_group,self.device)
++            logger.info("p102 two-device half-duplex slabs online")
++        self.p102_link = None
++        if self.ds1214_host_ar is not None and os.environ.get("P102_LINK")=="1":
++            from vllm_sm80.distributed.p102link import HostLink
++            self.p102_link=HostLink(self.cpu_group,self.device)
++            logger.info("p102: pipelined reductions and exact host gathers enabled")
++        self.ds1214_bulk = None
++        if self.ds1214_host_ar is not None and os.environ.get("DS1214_BULK") == "1":
++            from vllm_sm80.distributed.bulk import BulkReduction
++            self.ds1214_bulk = BulkReduction(self.cpu_group, self.device, max_size=4096*10240)
++            if not self.ds1214_bulk.disabled:
++                logger.info("p102: prefill DMA reduction ready for %s",unique_name)
+         self.ca_comm: CustomAllreduce | None = None
+         self.qr_comm: QuickAllReduce | None = None
+         self.symm_mem_comm: SymmMemCommunicator | None = None
+@@ -303,6 +329,21 @@
+         )
+ 
+     def all_reduce(self, input_):
++        if (self._lab_peer is not None and input_.dtype==torch.bfloat16
++                and input_.numel()%5120==0 and 64*5120<=input_.numel()<=4096*5120):
++            from vllm.models.deepseek_v4_1.nvidia.p102_overlap314 import collect314
++            return collect314(input_.contiguous(),self._lab_peer)
++        if (self.ds1214_host_ar is not None and input_.dtype == torch.bfloat16
++                and input_.numel() % 5120 == 0
++                and self.ds1214_host_ar.should_host_ar(input_)):
++            return self.ds1214_host_ar.host_all_reduce(input_)
++        if (self.p102_link is not None and input_.dtype == torch.bfloat16
++                and input_.numel()%5120==0 and 0<input_.numel()*2<=self.p102_link.large.slot_bytes):
++            return self.p102_link.reduce(input_)
++        if (self.ds1214_bulk is not None and input_.dtype == torch.bfloat16
++                and input_.numel() % 5120 == 0
++                and self.ds1214_bulk.should_host_ar(input_)):
++            return self.ds1214_bulk.host_all_reduce(input_)
+         fi_ar_comm = self.fi_ar_comm
+         use_fi_ar = (
+             fi_ar_comm is not None
+@@ -395,6 +436,10 @@
+         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
+         if dim < 0:
+             dim += input_.dim()
++        if self.p102_link is not None:
++            value=self.p102_link.gather(input_,dim)
++            if value is not None:
++                return value
+         if dim == 0 and should_nccl_symm_mem_ag_rs():
+             return self._all_gather_symm_mem(input_.contiguous())
+ 
+@@ -613,6 +658,12 @@
+             raise ValueError("No PyNCCL communicator found")
+ 
+     def destroy(self):
++        if getattr(self,"_lab_peer",None) is not None:
++            with torch.cuda.device(self.device):self._lab_peer.close()
++            self._lab_peer=None
++        if getattr(self,"p102_link",None) is not None:
++            self.p102_link.close()
++            self.p102_link=None
+         if self.pynccl_comm is not None:
+             self.pynccl_comm.destroy()
+             self.pynccl_comm = None
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -766,6 +766,7 @@
+         os.environ.get("VLLM_ENABLE_PREGRAD_PASSES", "1") == "1"
+     ),
+     # Experimental: breakable cudagraph does not rely on torch.compile
++    "VLLM_DSV41_INLINE_WOB_QUANT": lambda: os.environ.get("VLLM_DSV41_INLINE_WOB_QUANT", "0") == "1",
+     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
+         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
+     ),
+--- a/vllm/model_executor/kernels/attention/dsa/dsv41_indexer.py
++++ b/vllm/model_executor/kernels/attention/dsa/dsv41_indexer.py
+@@ -1,6 +1,17 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Portable SM89/SM120 MXFP4 kernels for the DeepSeek V4.1 indexer."""
++"""Portable SM89/SM120 MXFP4 kernels for the DeepSeek V4.1 indexer.
++
++On SM120 the logits kernel feeds the packed e2m1 bytes and ue8m0 scales of q and K
++straight into the block-scaled FP4 tensor-core MMA through `tl.dot_scaled`
++(`mma.sync.m16n8k64.kind::mxf4nvf4.block_scale`); nothing is decoded. Other
++architectures keep the inline decode to BF16 and `tl.dot`. Products are exact in
++both paths (e2m1 times a power of two is representable), so the two differ only in
++fp32 accumulation order; the top-k sets they produce are identical on the shapes
++covered by the tests."""
++
++import functools
++import os
+ 
+ import torch
+ 
+@@ -12,7 +23,22 @@
+ SCALE_GROUP_SIZE = 32
+ SCALES_PER_HEAD = 4
+ CANDIDATE_BLOCK_SIZE = 8
++# Tile and pipeline configuration per code path. The FP4 tensor-core path has
++# no per-element decode, so wide tiles amortize the address and page-table work
++# (128 columns, one stage measured best on RTX PRO 6000). SM89 also benefits
++# from that tile, especially for candidate scoring with a few query rows.
+ _LOGITS_BLOCK_N = 16
++_LOGITS_NUM_STAGES = 2
++_LOGITS_BLOCK_N_FP4 = 128
++_LOGITS_NUM_STAGES_FP4 = 1
++# Each program strides over a row's column tiles, so the grid does not depend
++# on the row's context and CUDA graph replays stay valid. The number of
++# programs per row targets a fixed total: few rows (decode) get many programs
++# for parallelism, many rows (prefill) get few so q is loaded once per row and
++# the K tiles are shared through L2 across the rows scoring the same tile.
++_LOGITS_TARGET_PROGRAMS = 16_384
++_LOGITS_MIN_TILE_PROGRAMS = 8
++_LOGITS_NUM_WARPS = 4
+ _CUDA_GRID_Y_LIMIT = 65_535
+ 
+ _INDEX_HEADS = tl.constexpr(32)
+@@ -21,6 +47,7 @@
+ _SCALE_GROUP_SIZE = tl.constexpr(32)
+ _SCALES_PER_HEAD = tl.constexpr(4)
+ _CANDIDATE_BLOCK_SIZE = tl.constexpr(8)
++_FILL_BLOCK = tl.constexpr(256)
+ 
+ 
+ @triton.jit
+@@ -34,9 +61,49 @@
+ 
+ 
+ @triton.jit
++def _mxfp4_indexer_q_decode_kernel(
++    q_values,
++    q_scales,
++    q_decoded,
++    qv_stride_row,
++    qv_stride_head,
++    qs_stride_row,
++    qs_stride_head,
++):
++    # One program per row: decode 32 heads x 128 dims of MXFP4 q to BF16 once,
++    # with exactly the arithmetic the logits kernel uses inline.
++    row = tl.program_id(0).to(tl.int64)
++    dims = tl.arange(0, _INDEX_HEAD_DIM)
++    heads = tl.arange(0, _INDEX_HEADS)
++    packed_dim = dims // 2
++    q_bytes = tl.load(
++        q_values
++        + row * qv_stride_row
++        + heads[:, None] * qv_stride_head
++        + packed_dim[None, :]
++    )
++    q_nibbles = tl.where((dims[None, :] & 1) == 0, q_bytes & 0xF, q_bytes >> 4)
++    q_scale_bytes = tl.load(
++        q_scales
++        + row * qs_stride_row
++        + heads[:, None] * qs_stride_head
++        + (dims[None, :] // _SCALE_GROUP_SIZE)
++    )
++    q = _decode_e2m1(q_nibbles) * tl.exp2(q_scale_bytes.to(tl.float32) - 127.0)
++    tl.store(
++        q_decoded
++        + row * (_INDEX_HEADS * _INDEX_HEAD_DIM)
++        + heads[:, None] * _INDEX_HEAD_DIM
++        + dims[None, :],
++        q.to(tl.bfloat16),
++    )
++
++
++@triton.jit
+ def _mxfp4_indexer_logits_kernel(
+     q_values,
+     q_scales,
++    q_decoded,
+     k_cache,
+     weights,
+     block_tables,
+@@ -59,115 +126,219 @@
+     width,
+     PAGE_SIZE: tl.constexpr,
+     ROW_REPEAT: tl.constexpr,
++    ROW_OFFSET: tl.constexpr,
+     PREFILL: tl.constexpr,
+     USE_CANDIDATES: tl.constexpr,
+     CANDIDATE_STRIDE_ROW: tl.constexpr,
+-    SWAP_GRID_AXES: tl.constexpr,
+     BLOCK_N: tl.constexpr,
++    Q_PREDECODED: tl.constexpr,
++    FP4_DOT: tl.constexpr,
+ ):
+-    if SWAP_GRID_AXES:
+-        row = tl.program_id(1).to(tl.int64)
+-        col_tile = tl.program_id(0)
+-    else:
+-        row = tl.program_id(0).to(tl.int64)
+-        col_tile = tl.program_id(1)
+-    cols = col_tile * BLOCK_N + tl.arange(0, BLOCK_N)
++    row = tl.program_id(0).to(tl.int64)
++    first_tile = tl.program_id(1)
++    tile_programs = tl.num_programs(1)
+     dims = tl.arange(0, _INDEX_HEAD_DIM)
+     heads = tl.arange(0, _INDEX_HEADS)
+ 
++    # Per-row bounds. Dense rows score only [first_col, stop); the columns
++    # outside get -inf from the fill loops below, so the output equals the
++    # one-tile-per-program kernel bit for bit while the work follows the
++    # row's context instead of the launch width.
+     if PREFILL:
+         start = tl.load(row_starts + row)
+         end = tl.load(row_ends + row)
+         has_context = end > start
+         req = tl.load(token_to_seq + start, mask=has_context, other=0).to(tl.int64)
+         if USE_CANDIDATES:
+-            candidate_slot = cols // _CANDIDATE_BLOCK_SIZE
+-            candidate_offset = cols % _CANDIDATE_BLOCK_SIZE
+-            candidate_block = tl.load(
+-                candidates + row * CANDIDATE_STRIDE_ROW + candidate_slot,
+-                mask=cols < width,
+-                other=-1,
+-            ).to(tl.int64)
+-            token = candidate_block * _CANDIDATE_BLOCK_SIZE + candidate_offset
+-            valid = (
+-                (cols < width)
+-                & has_context
+-                & (candidate_block >= 0)
+-                & (token < end - start)
+-            )
++            first_col = 0
++            stop = width
+         else:
+-            packed_col = cols
+-            valid = (packed_col >= start) & (packed_col < end) & (packed_col < width)
+-            req = tl.load(token_to_seq + packed_col, mask=valid, other=0).to(tl.int64)
+-            req_start = tl.load(cu_seq_lens + req, mask=valid, other=0)
+-            token = packed_col - req_start
++            first_col = tl.minimum(start, width)
++            stop = tl.minimum(end, width)
+     else:
+-        req = row // ROW_REPEAT
++        req = (row + ROW_OFFSET) // ROW_REPEAT
+         end = tl.load(row_ends + row)
+-        if USE_CANDIDATES:
+-            candidate_slot = cols // _CANDIDATE_BLOCK_SIZE
+-            candidate_offset = cols % _CANDIDATE_BLOCK_SIZE
+-            candidate_block = tl.load(
+-                candidates + row * CANDIDATE_STRIDE_ROW + candidate_slot,
+-                mask=cols < width,
+-                other=-1,
+-            ).to(tl.int64)
+-            token = candidate_block * _CANDIDATE_BLOCK_SIZE + candidate_offset
+-            valid = (cols < width) & (candidate_block >= 0) & (token < end)
++        first_col = 0
++        stop = width if USE_CANDIDATES else tl.minimum(end, width)
++    first_tile_of_row = first_col // BLOCK_N
++    stop = tl.maximum(stop, first_tile_of_row * BLOCK_N)
++    last_tile = (stop + BLOCK_N - 1) // BLOCK_N
++    my_first_tile = first_tile_of_row + first_tile
++    num_tiles = (last_tile - my_first_tile + tile_programs - 1) // tile_programs
++
++    if FP4_DOT:
++        # q stays packed: [32 heads, 64 bytes] e2m1 pairs (even dim in the low
++        # nibble) and [32, 4] ue8m0 scales, the layouts tl.dot_scaled expects.
++        packed = tl.arange(0, _PACKED_HEAD_DIM)
++        grp = tl.arange(0, _SCALES_PER_HEAD)
++        q_bytes = tl.load(
++            q_values
++            + row * qv_stride_row
++            + heads[:, None] * qv_stride_head
++            + packed[None, :]
++        )
++        q_scale_bytes = tl.load(
++            q_scales
++            + row * qs_stride_row
++            + heads[:, None] * qs_stride_head
++            + grp[None, :]
++        )
++    else:
++        packed_dim = dims // 2
++        if Q_PREDECODED:
++            # BF16 q written by _mxfp4_indexer_q_decode_kernel; equal to the inline
++            # decode below after its cast to BF16 for tl.dot.
++            q = tl.load(
++                q_decoded
++                + row * (_INDEX_HEADS * _INDEX_HEAD_DIM)
++                + heads[:, None] * _INDEX_HEAD_DIM
++                + dims[None, :]
++            )
+         else:
+-            token = cols
+-            valid = (cols < width) & (token < end)
+-
+-    logical_block = token // PAGE_SIZE
+-    block_offset = token % PAGE_SIZE
+-    valid = valid & (token >= 0) & (logical_block < block_table_width)
+-    physical_block = tl.load(
+-        block_tables + req * block_table_stride + logical_block,
+-        mask=valid,
+-        other=-1,
+-    ).to(tl.int64)
+-    valid = valid & (physical_block >= 0) & (physical_block < num_cache_blocks)
++            q_bytes = tl.load(
++                q_values
++                + row * qv_stride_row
++                + heads[:, None] * qv_stride_head
++                + packed_dim[None, :]
++            )
++            q_nibbles = tl.where((dims[None, :] & 1) == 0, q_bytes & 0xF, q_bytes >> 4)
++            q_scale_bytes = tl.load(
++                q_scales
++                + row * qs_stride_row
++                + heads[:, None] * qs_stride_head
++                + (dims[None, :] // _SCALE_GROUP_SIZE)
++            )
++            q = _decode_e2m1(q_nibbles) * tl.exp2(q_scale_bytes.to(tl.float32) - 127.0)
++    head_weights = tl.load(weights + row * weight_stride_row + heads)
+ 
+-    packed_dim = dims // 2
+-    q_bytes = tl.load(
+-        q_values
+-        + row * qv_stride_row
+-        + heads[:, None] * qv_stride_head
+-        + packed_dim[None, :]
+-    )
+-    q_nibbles = tl.where((dims[None, :] & 1) == 0, q_bytes & 0xF, q_bytes >> 4)
+-    q_scale_bytes = tl.load(
+-        q_scales
+-        + row * qs_stride_row
+-        + heads[:, None] * qs_stride_head
+-        + (dims[None, :] // _SCALE_GROUP_SIZE)
+-    )
+-    q = _decode_e2m1(q_nibbles) * tl.exp2(q_scale_bytes.to(tl.float32) - 127.0)
++    for i in range(0, num_tiles):
++        col_tile = my_first_tile + i * tile_programs
++        cols = col_tile * BLOCK_N + tl.arange(0, BLOCK_N)
++        if PREFILL:
++            if USE_CANDIDATES:
++                candidate_slot = cols // _CANDIDATE_BLOCK_SIZE
++                candidate_offset = cols % _CANDIDATE_BLOCK_SIZE
++                candidate_block = tl.load(
++                    candidates + row * CANDIDATE_STRIDE_ROW + candidate_slot,
++                    mask=cols < width,
++                    other=-1,
++                ).to(tl.int64)
++                token = candidate_block * _CANDIDATE_BLOCK_SIZE + candidate_offset
++                valid = (
++                    (cols < width)
++                    & has_context
++                    & (candidate_block >= 0)
++                    & (token < end - start)
++                )
++                tile_req = req
++            else:
++                packed_col = cols
++                valid = (
++                    (packed_col >= start) & (packed_col < end) & (packed_col < width)
++                )
++                tile_req = tl.load(token_to_seq + packed_col, mask=valid, other=0).to(
++                    tl.int64
++                )
++                req_start = tl.load(cu_seq_lens + tile_req, mask=valid, other=0)
++                token = packed_col - req_start
++        else:
++            tile_req = req
++            if USE_CANDIDATES:
++                candidate_slot = cols // _CANDIDATE_BLOCK_SIZE
++                candidate_offset = cols % _CANDIDATE_BLOCK_SIZE
++                candidate_block = tl.load(
++                    candidates + row * CANDIDATE_STRIDE_ROW + candidate_slot,
++                    mask=cols < width,
++                    other=-1,
++                ).to(tl.int64)
++                token = candidate_block * _CANDIDATE_BLOCK_SIZE + candidate_offset
++                valid = (cols < width) & (candidate_block >= 0) & (token < end)
++            else:
++                token = cols
++                valid = (cols < width) & (token < end)
++
++        logical_block = token // PAGE_SIZE
++        block_offset = token % PAGE_SIZE
++        valid = valid & (token >= 0) & (logical_block < block_table_width)
++        physical_block = tl.load(
++            block_tables + tile_req * block_table_stride + logical_block,
++            mask=valid,
++            other=-1,
++        ).to(tl.int64)
++        valid = valid & (physical_block >= 0) & (physical_block < num_cache_blocks)
++
++        if FP4_DOT:
++            # K stays packed too: [64 bytes, BLOCK_N] values and [BLOCK_N, 4]
++            # scales (dot_scaled wants rhs scales as [N, K // 32]).
++            value_offsets = (
++                physical_block[None, :] * cache_block_stride
++                + block_offset[None, :] * _PACKED_HEAD_DIM
++                + packed[:, None]
++            )
++            k_bytes = tl.load(k_cache + value_offsets, mask=valid[None, :], other=0)
++            scale_offsets = (
++                physical_block[:, None] * cache_block_stride
++                + PAGE_SIZE * _PACKED_HEAD_DIM
++                + block_offset[:, None] * _SCALES_PER_HEAD
++                + grp[None, :]
++            )
++            k_scale_bytes = tl.load(
++                k_cache + scale_offsets, mask=valid[:, None], other=127
++            )
++            head_scores = tl.dot_scaled(
++                q_bytes, q_scale_bytes, "e2m1", k_bytes, k_scale_bytes, "e2m1"
++            )
++        else:
++            value_offsets = (
++                physical_block[None, :] * cache_block_stride
++                + block_offset[None, :] * _PACKED_HEAD_DIM
++                + packed_dim[:, None]
++            )
++            k_bytes = tl.load(k_cache + value_offsets, mask=valid[None, :], other=0)
++            k_nibbles = tl.where((dims[:, None] & 1) == 0, k_bytes & 0xF, k_bytes >> 4)
++            scale_offsets = (
++                physical_block[None, :] * cache_block_stride
++                + PAGE_SIZE * _PACKED_HEAD_DIM
++                + block_offset[None, :] * _SCALES_PER_HEAD
++                + (dims[:, None] // _SCALE_GROUP_SIZE)
++            )
++            k_scale_bytes = tl.load(
++                k_cache + scale_offsets, mask=valid[None, :], other=0
++            )
++            k = _decode_e2m1(k_nibbles) * tl.exp2(k_scale_bytes.to(tl.float32) - 127.0)
+ 
+-    value_offsets = (
+-        physical_block[None, :] * cache_block_stride
+-        + block_offset[None, :] * _PACKED_HEAD_DIM
+-        + packed_dim[:, None]
+-    )
+-    k_bytes = tl.load(k_cache + value_offsets, mask=valid[None, :], other=0)
+-    k_nibbles = tl.where((dims[:, None] & 1) == 0, k_bytes & 0xF, k_bytes >> 4)
+-    scale_offsets = (
+-        physical_block[None, :] * cache_block_stride
+-        + PAGE_SIZE * _PACKED_HEAD_DIM
+-        + block_offset[None, :] * _SCALES_PER_HEAD
+-        + (dims[:, None] // _SCALE_GROUP_SIZE)
+-    )
+-    k_scale_bytes = tl.load(k_cache + scale_offsets, mask=valid[None, :], other=0)
+-    k = _decode_e2m1(k_nibbles) * tl.exp2(k_scale_bytes.to(tl.float32) - 127.0)
++            head_scores = tl.dot(q.to(tl.bfloat16), k.to(tl.bfloat16))
++        scores = tl.sum(tl.maximum(head_scores, 0.0) * head_weights[:, None], axis=0)
++        tl.store(
++            logits + row * logits_stride_row + cols,
++            tl.where(valid, scores, -float("inf")),
++            mask=cols < width,
++        )
+ 
+-    head_scores = tl.dot(q.to(tl.bfloat16), k.to(tl.bfloat16))
+-    head_weights = tl.load(weights + row * weight_stride_row + heads)
+-    scores = tl.sum(tl.maximum(head_scores, 0.0) * head_weights[:, None], axis=0)
+-    tl.store(
+-        logits + row * logits_stride_row + cols,
+-        tl.where(valid, scores, -float("inf")),
+-        mask=cols < width,
+-    )
++    if not USE_CANDIDATES:
++        # Columns outside [first_tile_of_row * BLOCK_N, last_tile * BLOCK_N) hold
++        # no keys for this row: write -inf without touching the cache.
++        fill_cols = tl.arange(0, _FILL_BLOCK)
++        neg_inf = tl.full([_FILL_BLOCK], -float("inf"), tl.float32)
++        tail_start = last_tile * BLOCK_N + first_tile * _FILL_BLOCK
++        fill_step = tile_programs * _FILL_BLOCK
++        num_tail = (width - tail_start + fill_step - 1) // fill_step
++        for i in range(0, num_tail):
++            cols = tail_start + i * fill_step + fill_cols
++            tl.store(
++                logits + row * logits_stride_row + cols, neg_inf, mask=cols < width
++            )
++        if PREFILL:
++            head_stop = first_tile_of_row * BLOCK_N
++            head_start = first_tile * _FILL_BLOCK
++            num_head = (head_stop - head_start + fill_step - 1) // fill_step
++            for i in range(0, num_head):
++                cols = head_start + i * fill_step + fill_cols
++                tl.store(
++                    logits + row * logits_stride_row + cols,
++                    neg_inf,
++                    mask=cols < head_stop,
++                )
+ 
+ 
+ @triton.jit
+@@ -212,6 +383,52 @@
+     )
+ 
+ 
++@functools.cache
++def _q_predecode_for_device(device_index: int) -> bool:
++    major, _ = torch.cuda.get_device_capability(device_index)
++    return (major, _) == (8, 9) or major == 12
++
++
++def _use_q_predecode(device: torch.device) -> bool:
++    """Decode q once per row in a separate kernel instead of in every program.
++
++    Only used when the FP4 tensor-core path is off (non-SM120 targets or
++    VLLM_DSV41_INDEXER_FP4_DOT=0). On SM120 each logits program otherwise
++    re-decodes the whole MXFP4 q (32 x 128 values) to score only BLOCK_N keys;
++    predecoding is 1.6-1.8x faster on production shapes with bit-identical
++    output. Other architectures keep the inline decode until measured.
++    """
++    if device.type != "cuda":
++        return False
++    index = (
++        device.index
++        if device.index is not None
++        else torch.accelerator.current_device_index()
++    )
++    return _q_predecode_for_device(index)
++
++
++def _predecode_q(q_values: torch.Tensor, q_scales: torch.Tensor) -> torch.Tensor:
++    rows = q_values.shape[0]
++    q_decoded = torch.empty(
++        (rows, INDEX_HEADS, INDEX_HEAD_DIM),
++        device=q_values.device,
++        dtype=torch.bfloat16,
++    )
++    if rows:
++        _mxfp4_indexer_q_decode_kernel[(rows,)](
++            q_values,
++            q_scales,
++            q_decoded,
++            q_values.stride(0),
++            q_values.stride(1),
++            q_scales.stride(0),
++            q_scales.stride(1),
++            num_warps=4,
++        )
++    return q_decoded
++
++
+ def _validate_inputs(
+     q_values: torch.Tensor,
+     q_scales: torch.Tensor,
+@@ -272,17 +489,48 @@
+     return out
+ 
+ 
+-def _logits_launch_grid(rows: int, width: int) -> tuple[tuple[int, int], bool]:
+-    col_tiles = triton.cdiv(width, _LOGITS_BLOCK_N)
+-    swap_grid_axes = col_tiles > _CUDA_GRID_Y_LIMIT
+-    if swap_grid_axes and rows > _CUDA_GRID_Y_LIMIT:
+-        raise ValueError(
+-            "DeepSeek V4.1 native indexer cannot launch with both "
+-            f"rows={rows} and column tiles={col_tiles} above "
+-            f"the CUDA grid-y limit {_CUDA_GRID_Y_LIMIT}"
+-        )
+-    grid = (col_tiles, rows) if swap_grid_axes else (rows, col_tiles)
+-    return grid, swap_grid_axes
++@functools.cache
++def _fp4_dot_for_device(device_index: int) -> bool:
++    major, _ = torch.cuda.get_device_capability(device_index)
++    return major == 12 and hasattr(tl, "dot_scaled")
++
++
++def _use_fp4_dot(device: torch.device) -> bool:
++    """Score with the block-scaled FP4 tensor-core MMA instead of decoding.
++
++    SM120 lowers tl.dot_scaled(e2m1, e2m1) to a native MMA; on other targets
++    Triton would emulate it by upcasting, which is slower than the inline decode.
++    VLLM_DSV41_INDEXER_FP4_DOT=0 forces the decode path for bisecting.
++    """
++    if (
++        device.type != "cuda"
++        or os.environ.get("VLLM_DSV41_INDEXER_FP4_DOT", "1") == "0"
++    ):
++        return False
++    index = (
++        device.index
++        if device.index is not None
++        else torch.accelerator.current_device_index()
++    )
++    return _fp4_dot_for_device(index)
++
++
++def _logits_config(device: torch.device) -> tuple[bool, int, int]:
++    """(fp4_dot, BLOCK_N, num_stages) for the logits kernel on this device."""
++    if _use_fp4_dot(device):
++        return True, _LOGITS_BLOCK_N_FP4, _LOGITS_NUM_STAGES_FP4
++    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (8, 9):
++        return False, 16, 2
++    return False, _LOGITS_BLOCK_N, _LOGITS_NUM_STAGES
++
++
++def _logits_launch_grid(
++    rows: int, width: int, block_n: int = _LOGITS_BLOCK_N
++) -> tuple[int, int]:
++    col_tiles = triton.cdiv(width, block_n)
++    per_row = max(_LOGITS_MIN_TILE_PROGRAMS, _LOGITS_TARGET_PROGRAMS // max(rows, 1))
++    tile_programs = max(1, min(col_tiles, per_row, _CUDA_GRID_Y_LIMIT))
++    return rows, tile_programs
+ 
+ 
+ def dsv41_mxfp4_dense_logits(
+@@ -298,6 +546,7 @@
+     cu_seq_lens: torch.Tensor | None = None,
+     token_to_seq: torch.Tensor | None = None,
+     row_repeat: int = 1,
++    row_offset: int = 0,
+     out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Compute dense V4.1 index scores directly from segregated MXFP4 pages."""
+@@ -320,10 +569,21 @@
+     logits = _prepare_logits_out(q_values, rows, width, out)
+     if rows == 0 or width == 0:
+         return logits
+-    grid, swap_grid_axes = _logits_launch_grid(rows, width)
++    fp4_dot, block_n, num_stages = _logits_config(q_values.device)
++    grid = _logits_launch_grid(rows, width, block_n)
++    if (prefill and not fp4_dot and rows>=4 and width>=8192
++            and block_tables.shape[0]==1 and cu_seq_lens.numel()==2
++            and block_tables.stride(-1)==1 and logits.stride(-1)==1
++            and q_values.device.type=="cuda" and _use_q_predecode(q_values.device)):
++        from .p102_prefill import grouped
++        return grouped(q_values,q_scales,k_cache,weights,block_tables,
++            row_ends,width,row_starts,cu_seq_lens,logits)
++    q_predecoded = not fp4_dot and _use_q_predecode(q_values.device)
++    q_decoded = _predecode_q(q_values, q_scales) if q_predecoded else q_values
+     _mxfp4_indexer_logits_kernel[grid](
+         q_values,
+         q_scales,
++        q_decoded,
+         k_cache,
+         weights,
+         block_tables,
+@@ -346,13 +606,15 @@
+         width,
+         PAGE_SIZE=k_cache.shape[1],
+         ROW_REPEAT=row_repeat,
++        ROW_OFFSET=row_offset,
+         PREFILL=prefill,
+         USE_CANDIDATES=False,
+         CANDIDATE_STRIDE_ROW=0,
+-        SWAP_GRID_AXES=swap_grid_axes,
+-        BLOCK_N=_LOGITS_BLOCK_N,
+-        num_warps=4,
+-        num_stages=2,
++        BLOCK_N=block_n,
++        Q_PREDECODED=q_predecoded,
++        FP4_DOT=fp4_dot,
++        num_warps=_LOGITS_NUM_WARPS,
++        num_stages=num_stages,
+     )
+     return logits
+ 
+@@ -370,6 +632,7 @@
+     cu_seq_lens: torch.Tensor | None = None,
+     token_to_seq: torch.Tensor | None = None,
+     row_repeat: int = 1,
++    row_offset: int = 0,
+     out: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Score only the token positions named by request-local candidate blocks."""
+@@ -397,10 +660,14 @@
+     logits = _prepare_logits_out(q_values, rows, width, out)
+     if rows == 0 or width == 0:
+         return logits
+-    grid, swap_grid_axes = _logits_launch_grid(rows, width)
++    fp4_dot, block_n, num_stages = _logits_config(q_values.device)
++    grid = _logits_launch_grid(rows, width, block_n)
++    q_predecoded = not fp4_dot and _use_q_predecode(q_values.device)
++    q_decoded = _predecode_q(q_values, q_scales) if q_predecoded else q_values
+     _mxfp4_indexer_logits_kernel[grid](
+         q_values,
+         q_scales,
++        q_decoded,
+         k_cache,
+         weights,
+         block_tables,
+@@ -423,13 +690,15 @@
+         width,
+         PAGE_SIZE=k_cache.shape[1],
+         ROW_REPEAT=row_repeat,
++        ROW_OFFSET=row_offset,
+         PREFILL=prefill,
+         USE_CANDIDATES=True,
+         CANDIDATE_STRIDE_ROW=candidates.stride(0),
+-        SWAP_GRID_AXES=swap_grid_axes,
+-        BLOCK_N=_LOGITS_BLOCK_N,
+-        num_warps=4,
+-        num_stages=2,
++        BLOCK_N=block_n,
++        Q_PREDECODED=q_predecoded,
++        FP4_DOT=fp4_dot,
++        num_warps=_LOGITS_NUM_WARPS,
++        num_stages=num_stages,
+     )
+     return logits
+ 
+--- a/vllm/model_executor/kernels/linear/mxfp8/ada.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/ada.py
+@@ -2,9 +2,14 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Native K32 MXFP8 linear kernel for Ada (SM89)."""
+ 
++from typing import cast
++import os
++from . import mxruntime
++
+ import torch
+ from torch.nn.parameter import Parameter
+ 
++from vllm import envs
+ from vllm.model_executor.layers.fusion.quant_activation import (
+     QuantizedActivation,
+     as_quantized_activation,
+@@ -39,6 +44,7 @@
+     SPLIT_K: tl.constexpr,
+     BLOCK_M: tl.constexpr,
+     BLOCK_N: tl.constexpr,
++    QUANTIZE_INPUT: tl.constexpr = False,
+ ):
+     pid = tl.program_id(0)
+     split_id = tl.program_id(1)
+@@ -58,17 +64,25 @@
+             mask=mask_m[:, None],
+             other=0.0,
+         )
++        if QUANTIZE_INPUT:
++            values = x.to(tl.float32)
++            amax = tl.maximum(tl.max(tl.abs(values), axis=1), 1e-4)
++            x_scale_exp = tl.minimum(
++                tl.maximum(tl.ceil(tl.log2(amax / 448.0)) + 127.0, 0.0), 254.0
++            )
++            x = (values * tl.exp2(127.0 - x_scale_exp[:, None])).to(tl.float8e4nv)
+         weight = tl.load(
+             w_ptr + offs_k[:, None] * N + offs_n[None, :],
+             mask=mask_n[None, :],
+             other=0.0,
+         )
+         group = k_start // 32
+-        x_scale_exp = tl.load(
+-            x_scale_ptr + offs_m * (K // 32) + group,
+-            mask=mask_m,
+-            other=0,
+-        ).to(tl.float32)
++        if not QUANTIZE_INPUT:
++            x_scale_exp = tl.load(
++                x_scale_ptr + offs_m * (K // 32) + group,
++                mask=mask_m,
++                other=0,
++            ).to(tl.float32)
+         w_scale_exp = tl.load(
+             w_scale_ptr + offs_n * (K // 32) + group,
+             mask=mask_n,
+@@ -169,6 +183,39 @@
+             return 16
+         return 32
+ 
++    @classmethod
++    def _launch_config(
++        cls, rows: int, input_size: int, output_size: int
++    ) -> tuple[int, int, int]:
++        # Measured on p102 with changing weights (working set larger than L2).
++        if 1 <= rows <= 10:
++            tile = {
++                (5120, 1792): (16, 32, 16),
++                (1024, 5120): (16, 64, 8),
++                (1280, 4096): (16, 32, 8),
++                (5120, 576): (16, 32, 16),
++                (288, 5120): (16, 64, 4),
++                (5120, 5120): (16, 64, 8),
++                (5120, 1280): (16, 32, 16),
++                (6144, 25600): (16, 128, 2),
++                (6144, 3200): (16, 64, 8),
++            }.get((input_size, output_size))
++            if tile is not None:
++                return tile
++        # Profiled SM89 decode shapes; preserve the generic grid elsewhere.
++        if 0 < rows <= 32:
++            split_k = {
++                (1280, 4096): 4,
++                (1280, 8192): 2,
++                (2048, 5120): 4,
++                (6144, 6400): 4,
++            }.get((input_size, output_size))
++            if split_k is not None:
++                return 32, 64, split_k
++            if rows <= 8 and input_size == 5120 and output_size in (1152, 1792):
++                return 16, 64, 8
++        return 32, 64, cls._split_k(rows, output_size)
++
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+         weight = layer.weight.data
+         output_size, input_size = weight.shape
+@@ -191,6 +238,17 @@
+                 "Ada MXFP8 expects uint8 UE8M0 weight scales, got "
+                 f"{layer.weight_scale.dtype}."
+             )
++        split = mxruntime.SPLITS.get((input_size,output_size),0)
++        if os.environ.get("P102_MX89")!="1":
++            split=0
++        layer._p102_split=split
++        if split:
++            wg,sg=mxruntime.store_layout(weight.contiguous(),layer.weight_scale.data.contiguous())
++            layer.weight=Parameter(wg,requires_grad=False)
++            layer.weight_scale=Parameter(sg,requires_grad=False)
++            layer._ada_mxfp8_input_size=input_size
++            layer._ada_mxfp8_output_size=output_size
++            return
+         layer.weight = Parameter(weight.t().contiguous(), requires_grad=False)
+         layer.weight_scale = Parameter(
+             layer.weight_scale.data.contiguous(), requires_grad=False
+@@ -205,6 +263,7 @@
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.dtype, torch.Size]:
+         quantized = as_quantized_activation(x, kMxfp8Dynamic)
+         if quantized is None:
++            assert isinstance(x, torch.Tensor)
+             input_shape = x.shape
+             output_dtype = x.dtype
+             x_2d = x.reshape(-1, input_size)
+@@ -236,13 +295,50 @@
+     ) -> torch.Tensor:
+         input_size = layer._ada_mxfp8_input_size
+         output_size = layer._ada_mxfp8_output_size
+-        xq, x_scale, output_dtype, input_shape = self._quantize_input(x, input_size)
++        p102_split=getattr(layer,"_p102_split",0)
++        if (p102_split and bias is None and isinstance(x,torch.Tensor)
++            and x.is_contiguous() and x.dtype==torch.bfloat16
++            and 1<=x.numel()//input_size<=8):
++            return torch.ops.vllm.p102_mx89(x.view(-1,input_size),None,layer.weight,
++                                           layer.weight_scale,p102_split).view(*x.shape[:-1],output_size)
++        inline_quant = (
++            envs.VLLM_DSV41_INLINE_WOB_QUANT
++            and isinstance(x, torch.Tensor)
++            and x.dtype == torch.bfloat16
++            and x.is_contiguous()
++            and bias is None
++            and (input_size, output_size) == (1024, 5120)
++            and 4 <= x.numel() // input_size <= 128
++        )
++        if inline_quant:
++            x = cast(torch.Tensor, x)
++            xq = x.reshape(-1, input_size)
++            x_scale, output_dtype, input_shape = None, x.dtype, x.shape
++        else:
++            xq, x_scale, output_dtype, input_shape = self._quantize_input(x, input_size)
+         rows = xq.shape[0]
+         output = torch.empty((rows, output_size), dtype=output_dtype, device=xq.device)
+-        block_m = 32
+-        block_n = 64
++        if (not torch.compiler.is_compiling() and 640 <= rows <=4096
++            and True and bias is None and output_dtype==torch.bfloat16 and x_scale is not None):
++            from .p102_k32 import run
++            from vllm.p102_tile341 import invoke as _tile,compare as _compare
++            ticket341=_tile(xq,x_scale,layer,output,input_size,output_size,p102_split)
++            if ticket341 is True:
++                return output.view(*input_shape[:-1],output_size)
++            if run(xq,x_scale,layer,output,input_size,output_size,p102_split):
++                if ticket341 is not None:_compare(ticket341,output)
++                return output.view(*input_shape[:-1],output_size)
++            if ticket341 is not None:raise RuntimeError('K32 missing reference')
++        if p102_split:
++            if (1<=rows<=8 and bias is None and output_dtype==torch.bfloat16
++                    and xq.is_contiguous() and x_scale is not None):
++                return torch.ops.vllm.p102_mx89(xq,x_scale,layer.weight,layer.weight_scale,
++                                               p102_split).view(*input_shape[:-1],output_size)
++            w_use,ws_use=mxruntime.prefill_layout(layer.weight,layer.weight_scale)
++        else:
++            w_use,ws_use=layer.weight,layer.weight_scale
++        block_m, block_n, split_k = self._launch_config(rows, input_size, output_size)
+         output_tiles = triton.cdiv(rows, block_m) * triton.cdiv(output_size, block_n)
+-        split_k = self._split_k(rows, output_size)
+         partial = (
+             output
+             if split_k == 1
+@@ -255,9 +351,9 @@
+         grid = (output_tiles, split_k)
+         _ada_mxfp8_k32_linear_kernel[grid](
+             xq,
+-            layer.weight,
++            w_use,
+             x_scale,
+-            layer.weight_scale,
++            ws_use,
+             bias if bias is not None else output,
+             partial,
+             rows,
+@@ -267,6 +363,7 @@
+             SPLIT_K=split_k,
+             BLOCK_M=block_m,
+             BLOCK_N=block_n,
++            QUANTIZE_INPUT=inline_quant,
+             num_warps=4,
+         )
+         if split_k > 1:
+--- a/vllm/model_executor/kernels/mhc/deepseek_v41.py
++++ b/vllm/model_executor/kernels/mhc/deepseek_v41.py
+@@ -149,6 +149,10 @@
+         return outputs
+     use_gemv = tokens <= 32
+     splits = 1 if use_gemv else 16 if tokens <= 128 else 4 if tokens <= 1024 else 1
++    # Adapt the SM89 launch from yhfgyyf/vllm-deepseek-v4-sm89, K2.
++    ada = use_gemv and width == 20480 and torch.cuda.get_device_capability(residual.device) == (8, 9)
++    if ada:
++        splits = 8
+     mixes = torch.empty(
+         (splits, tokens, mix_size), device=residual.device, dtype=torch.float32
+     )
+@@ -156,7 +160,9 @@
+     if use_gemv:
+         from .tilelang import _tilelang_hc_prenorm_gemm
+ 
+-        _tilelang_hc_prenorm_gemm(x, fn, mixes, sqrsum, width // streams, streams)
++        _tilelang_hc_prenorm_gemm(
++            x, fn, mixes, sqrsum, width // streams, streams,
++            tile_n=4 if ada else 12, n_thr=128 if ada else 512, n_splits=splits)
+     else:
+         _native_hc_prenorm_gemm(x, fn, mixes, sqrsum)
+     fields = dict(
+--- a/vllm/model_executor/layers/fused_moe/config.py
++++ b/vllm/model_executor/layers/fused_moe/config.py
+@@ -1246,11 +1246,21 @@
+         assert use_ep
+         # In EP, each device owns a set of experts fully. There is no tensor
+         # parallel update tp_size, tp_rank, ep_size and ep_rank to reflect that.
+-        ep_size = tp_size
+-        ep_rank = tp_rank
++        # Local TP8 split: identical hidden states on every device, one final
++        # global reduction. Within each expert group, split only the intermediate
++        # feature dimension. Both projections and their scales use that split.
++        import os
++        width = int(os.environ.get("DS1214_EXPERT_TP", "1"))
++        if width != 1:
++            assert width in (2, 4) and tp_size == 8
++            assert dp_size == pcp_size == sp_size_ == 1
++            assert not vllm_parallel_config.enable_ep_weight_filter
++            assert not vllm_parallel_config.enable_eplb
++        ep_size = tp_size // width
++        ep_rank = tp_rank // width
+         return FusedMoEParallelConfig(
+-            tp_size=1,
+-            tp_rank=0,
++            tp_size=width,
++            tp_rank=tp_rank % width,
+             pcp_size=pcp_size,
+             pcp_rank=pcp_rank,
+             dp_size=dp_size,
+--- a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+@@ -803,7 +803,14 @@
+         intermediate_size = round_up(intermediate_size, 128)
+         hidden_size = round_up(hidden_size, 128)
+     elif backend in (Mxfp4MoeBackend.MARLIN, Mxfp4MoeBackend.BATCHED_MARLIN):
+-        intermediate_size = round_up(intermediate_size, 128)
++        import os
++        # For a 4-way split, 576 columns in down and 1152 in gate/up
++        # exactly satisfy the SM89 64x128 marlin_moe tile. Avoid zero rows.
++        small_tile = (hidden_size == 5120 and intermediate_size == 576
++                      and os.environ.get("DS1214_EXPERT_TP") == "4")
++        if hidden_size == 5120 and intermediate_size == 288 and os.environ.get("DS1214_FULL_TP") == "1":
++            small_tile = True
++        intermediate_size = round_up(intermediate_size, 64 if small_tile else 128)
+         if current_platform.is_xpu():
+             hidden_size = round_up(hidden_size, 128)
+         else:
+--- a/vllm/model_executor/layers/sparse_attn_indexer.py
++++ b/vllm/model_executor/layers/sparse_attn_indexer.py
+@@ -3,6 +3,7 @@
+ """Custom Sparse Attention Indexer layers."""
+ 
+ import torch
++from contextlib import contextmanager
+ 
+ import vllm.envs as envs
+ from vllm import _custom_ops as ops
+@@ -360,6 +361,9 @@
+     max_model_len: int,
+ ) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
+     max_logits_elements = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
++    import os
++    if os.environ.get("P102_SMALL_INDEX_POOL")=="1":
++        max_logits_elements //= 4
+     if max_logits_elements < max(max_model_len, DSV41_CANDIDATE_WIDTH):
+         raise ValueError(
+             "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB must fit at least one V4.1 "
+@@ -404,6 +408,50 @@
+     return rows
+ 
+ 
++# Prefill sharding backport from yhfgyyf/vllm-deepseek-v4-sm89
++# abd9d1eea7b38e6e0863aee53f24c384d9b6424f, using 8 existing TP ranks.
++@contextmanager
++def _dsv41_shard_rows(topk, candidates, candidate_write, width):
++    """Compute disjoint rows, then replicate only integer index results."""
++    # Same TP group for this single-node TP8, no PCP or DCP.
++    from vllm.distributed import get_tp_group
++    group = get_tp_group()
++    rows, k = topk.shape
++    # A single request has at most 8 live verification rows. Partition
++    # those rows as well when scanning dense long-context index pages.
++    if group.world_size != 2 or not ((rows >= 128 and width >= 2048) or
++                                     (rows >= 2 and width >= 65536)):
++        yield 0, rows, topk, candidates
++        return
++    rows_per_rank = (rows + group.world_size - 1) // group.world_size
++    start = min(group.rank_in_group * rows_per_rank, rows)
++    stop = min(start + rows_per_rank, rows)
++    candidate_width = candidates.shape[1] if candidate_write else 0
++    local = torch.full(
++        (rows_per_rank * (k + candidate_width),),
++        -1,
++        dtype=topk.dtype,
++        device=topk.device,
++    )
++    # Native top-k writes contiguous rows, so do not interleave the two outputs.
++    topk_elements = rows_per_rank * k
++    local_topk = local[:topk_elements].view(rows_per_rank, k)[: stop - start]
++    local_candidates = (
++        local[topk_elements:].view(rows_per_rank, candidate_width)[: stop - start]
++        if candidate_write
++        else candidates[start:stop]
++        if candidates is not None
++        else None
++    )
++    yield start, stop, local_topk, local_candidates
++    gathered = group.all_gather(local, dim=0).view(group.world_size, -1)
++    topk.copy_(gathered[:, :topk_elements].reshape(-1, k)[:rows])
++    if candidate_write:
++        candidates.copy_(
++            gathered[:, topk_elements:].reshape(-1, candidate_width)[:rows]
++        )
++
++
+ def _dsv41_native_indexer(
+     attn_metadata: DeepseekV32IndexerMetadata,
+     kv_cache: torch.Tensor,
+@@ -439,102 +487,125 @@
+         workspace_manager.get_simultaneous(*_dsv41_workspace_specs(max_model_len))
+     )
+ 
++    if (attn_metadata.num_prefills==1 and not attn_metadata.num_decodes
++            and candidate_blocks is None and not candidate_write and topk_tokens==512):
++        from vllm.p102_rows364 import apply
++        if apply(attn_metadata,kv_cache,q_quant,q_scale,weights,topk_indices_buffer,
++                 logits_scratch,dsv41_mxfp4_dense_logits,ops.top_k_per_row_prefill):
++            return topk_indices_buffer
++
+     if attn_metadata.num_prefills > 0:
+         assert attn_metadata.prefill is not None
+         for chunk in attn_metadata.prefill.chunks:
+             reads_candidates = candidate_blocks is not None and not candidate_write
+-            width = (
+-                candidate_blocks.shape[1] * candidate_block_size
+-                if reads_candidates
+-                else chunk.local_total_seq_lens
+-            )
+-            rows_per_chunk = _dsv41_rows_per_chunk(
+-                width,
+-                logits_scratch.numel(),
+-                needs_block_scores=candidate_blocks is not None and candidate_write,
+-            )
++            if reads_candidates:
++                assert candidate_blocks is not None
++                width = candidate_blocks.shape[1] * candidate_block_size
++            else:
++                width = chunk.local_total_seq_lens
++            needs_blocks=candidate_blocks is not None and candidate_write
++            capacity = _dsv41_rows_per_chunk(width,logits_scratch.numel(),needs_block_scores=needs_blocks)
++            from vllm.p102_views356 import capacity356
++            rows_per_chunk = capacity356(width,capacity,needs_blocks)
++            # The unsharded tail must still fit. For width >= 65,536 it
++            # has at most one row; for smaller widths fewer than 128.
++            if width>=2048 and (width>=65536 or capacity>=128):
++                import os
++                if os.environ.get("P102_SMALL_INDEX_POOL")=="1":
++                    from vllm.distributed import get_tp_group
++                    if get_tp_group().world_size==8:
++                        rows_per_chunk = min(8*capacity,_dsv41_rows_per_chunk(
++                            width,logits_scratch.numel()*4,needs_block_scores=needs_blocks))
+             num_rows = chunk.token_end - chunk.token_start
+             for row_offset in range(0, num_rows, rows_per_chunk):
+                 token_start = chunk.token_start + row_offset
+                 token_end = min(token_start + rows_per_chunk, chunk.token_end)
+                 rows = token_end - token_start
+-                local_rows = slice(row_offset, row_offset + rows)
+-                q_values = q_quant[token_start:token_end]
+-                q_scales = q_scale[token_start:token_end]
+-                chunk_weights = weights[token_start:token_end]
+-                topk_indices = topk_indices_buffer[token_start:token_end, :topk_tokens]
+-                chunk_candidates = (
++                all_topk = topk_indices_buffer[token_start:token_end, :topk_tokens]
++                all_candidates = (
+                     candidate_blocks[token_start:token_end]
+                     if candidate_blocks is not None
+                     else None
+                 )
+-                logits_out = logits_scratch[: rows * width].view(rows, width)
+-                if reads_candidates:
+-                    assert chunk_candidates is not None
+-                    logits = dsv41_mxfp4_candidate_logits(
++                with _dsv41_shard_rows(
++                    all_topk, all_candidates, candidate_write, width
++                ) as (first, last, topk_indices, chunk_candidates):
++                    if first == last:
++                        continue
++                    local_rows = slice(row_offset + first, row_offset + last)
++                    token_start += first
++                    token_end = token_start + last - first
++                    rows = last - first
++                    q_values = q_quant[token_start:token_end]
++                    q_scales = q_scale[token_start:token_end]
++                    chunk_weights = weights[token_start:token_end]
++                    logits_out = logits_scratch[: rows * width].view(rows, width)
++                    if reads_candidates:
++                        assert chunk_candidates is not None
++                        logits = dsv41_mxfp4_candidate_logits(
++                            q_values,
++                            q_scales,
++                            kv_cache,
++                            chunk_weights,
++                            chunk.block_table,
++                            chunk.cu_seqlen_ke[local_rows],
++                            chunk_candidates,
++                            row_starts=chunk.cu_seqlen_ks[local_rows],
++                            cu_seq_lens=chunk.cu_seq_lens,
++                            token_to_seq=chunk.token_to_seq,
++                            out=logits_out,
++                        )
++                        _dsv41_topk_from_candidates(
++                            logits,
++                            chunk_candidates,
++                            topk_indices,
++                            topk_workspace,
++                            lengths_scratch,
++                        )
++                        continue
++
++                    logits = dsv41_mxfp4_dense_logits(
+                         q_values,
+                         q_scales,
+                         kv_cache,
+                         chunk_weights,
+                         chunk.block_table,
+                         chunk.cu_seqlen_ke[local_rows],
+-                        chunk_candidates,
++                        width,
+                         row_starts=chunk.cu_seqlen_ks[local_rows],
+                         cu_seq_lens=chunk.cu_seq_lens,
+                         token_to_seq=chunk.token_to_seq,
+                         out=logits_out,
+                     )
+-                    _dsv41_topk_from_candidates(
+-                        logits,
+-                        chunk_candidates,
+-                        topk_indices,
+-                        topk_workspace,
+-                        lengths_scratch,
+-                    )
+-                    continue
+-
+-                logits = dsv41_mxfp4_dense_logits(
+-                    q_values,
+-                    q_scales,
+-                    kv_cache,
+-                    chunk_weights,
+-                    chunk.block_table,
+-                    chunk.cu_seqlen_ke[local_rows],
+-                    width,
+-                    row_starts=chunk.cu_seqlen_ks[local_rows],
+-                    cu_seq_lens=chunk.cu_seq_lens,
+-                    token_to_seq=chunk.token_to_seq,
+-                    out=logits_out,
+-                )
+-                if chunk_candidates is not None:
+-                    num_blocks = (
+-                        width + candidate_block_size - 1
+-                    ) // candidate_block_size
+-                    score_width = max(chunk_candidates.shape[1], num_blocks)
+-                    scores_out = block_scores_scratch[: rows * score_width].view(
+-                        rows, score_width
+-                    )
+-                    _select_candidate_blocks(
++                    if chunk_candidates is not None:
++                        num_blocks = (
++                            width + candidate_block_size - 1
++                        ) // candidate_block_size
++                        score_width = max(chunk_candidates.shape[1], num_blocks)
++                        scores_out = block_scores_scratch[: rows * score_width].view(
++                            rows, score_width
++                        )
++                        _select_candidate_blocks(
++                            logits,
++                            chunk.cu_seqlen_ks[local_rows],
++                            chunk.cu_seqlen_ke[local_rows],
++                            chunk_candidates.shape[1],
++                            candidate_block_size,
++                            chunk_candidates,
++                            topk_workspace,
++                            scores_out=scores_out,
++                            block_lens_out=lengths_scratch[:rows],
++                        )
++                    ops.top_k_per_row_prefill(
+                         logits,
+                         chunk.cu_seqlen_ks[local_rows],
+                         chunk.cu_seqlen_ke[local_rows],
+-                        chunk_candidates.shape[1],
+-                        candidate_block_size,
+-                        chunk_candidates,
+-                        topk_workspace,
+-                        scores_out=scores_out,
+-                        block_lens_out=lengths_scratch[:rows],
++                        topk_indices,
++                        rows,
++                        logits.stride(0),
++                        logits.stride(1),
++                        topk_tokens,
+                     )
+-                ops.top_k_per_row_prefill(
+-                    logits,
+-                    chunk.cu_seqlen_ks[local_rows],
+-                    chunk.cu_seqlen_ke[local_rows],
+-                    topk_indices,
+-                    rows,
+-                    logits.stride(0),
+-                    logits.stride(1),
+-                    topk_tokens,
+-                )
+ 
+     if attn_metadata.num_decodes > 0:
+         assert attn_metadata.decode is not None
+@@ -613,73 +684,83 @@
+             rows = row_end - row_start
+             row_slice = slice(row_start, row_end)
+             request_slice = slice(request_start, request_end)
+-            q_values = padded_q_values[request_slice]
+-            q_scales = padded_q_scales[request_slice]
+-            chunk_weights = padded_weights[row_slice]
+-            chunk_candidates = (
++            all_candidates = (
+                 padded_candidates[row_slice] if padded_candidates is not None else None
+             )
+-            chunk_topk_indices = topk_indices[row_slice]
+-            chunk_seq_lens = seq_lens[row_slice]
+-            logits_out = logits_scratch[: rows * width].view(rows, width)
+-            if reads_candidates:
+-                assert chunk_candidates is not None
+-                logits = dsv41_mxfp4_candidate_logits(
++            with _dsv41_shard_rows(
++                topk_indices[row_slice], all_candidates, candidate_write, width
++            ) as (first, last, chunk_topk_indices, chunk_candidates):
++                if first == last:
++                    continue
++                rows = last - first
++                local_rows = slice(row_start + first, row_start + last)
++                q_values = padded_q_values[request_slice].flatten(0, 1)[first:last]
++                q_scales = padded_q_scales[request_slice].flatten(0, 1)[first:last]
++                chunk_weights = padded_weights[local_rows]
++                chunk_seq_lens = seq_lens[local_rows]
++                logits_out = logits_scratch[: rows * width].view(rows, width)
++                if reads_candidates:
++                    assert chunk_candidates is not None
++                    logits = dsv41_mxfp4_candidate_logits(
++                        q_values,
++                        q_scales,
++                        kv_cache,
++                        chunk_weights,
++                        decode_metadata.block_table[request_slice],
++                        chunk_seq_lens,
++                        chunk_candidates,
++                        row_repeat=next_n,
++                        row_offset=first,
++                        out=logits_out,
++                    )
++                    _dsv41_topk_from_candidates(
++                        logits,
++                        chunk_candidates,
++                        chunk_topk_indices,
++                        topk_workspace,
++                        lengths_scratch,
++                    )
++                    continue
++
++                logits = dsv41_mxfp4_dense_logits(
+                     q_values,
+                     q_scales,
+                     kv_cache,
+                     chunk_weights,
+                     decode_metadata.block_table[request_slice],
+                     chunk_seq_lens,
+-                    chunk_candidates,
++                    width,
+                     row_repeat=next_n,
++                    row_offset=first,
+                     out=logits_out,
+                 )
+-                _dsv41_topk_from_candidates(
+-                    logits,
+-                    chunk_candidates,
+-                    chunk_topk_indices,
+-                    topk_workspace,
+-                    lengths_scratch,
+-                )
+-                continue
+-
+-            logits = dsv41_mxfp4_dense_logits(
+-                q_values,
+-                q_scales,
+-                kv_cache,
+-                chunk_weights,
+-                decode_metadata.block_table[request_slice],
+-                chunk_seq_lens,
+-                width,
+-                row_repeat=next_n,
+-                out=logits_out,
+-            )
+-            if chunk_candidates is not None:
+-                num_blocks = (width + candidate_block_size - 1) // candidate_block_size
+-                score_width = max(chunk_candidates.shape[1], num_blocks)
+-                scores_out = block_scores_scratch[: rows * score_width].view(
+-                    rows, score_width
+-                )
+-                _select_candidate_blocks(
++                if chunk_candidates is not None:
++                    num_blocks = (
++                        width + candidate_block_size - 1
++                    ) // candidate_block_size
++                    score_width = max(chunk_candidates.shape[1], num_blocks)
++                    scores_out = block_scores_scratch[: rows * score_width].view(
++                        rows, score_width
++                    )
++                    _select_candidate_blocks(
++                        logits,
++                        None,
++                        chunk_seq_lens,
++                        chunk_candidates.shape[1],
++                        candidate_block_size,
++                        chunk_candidates,
++                        topk_workspace,
++                        scores_out=scores_out,
++                        block_lens_out=lengths_scratch[:rows],
++                    )
++                torch.ops._C.persistent_topk(
+                     logits,
+-                    None,
+                     chunk_seq_lens,
+-                    chunk_candidates.shape[1],
+-                    candidate_block_size,
+-                    chunk_candidates,
++                    chunk_topk_indices,
+                     topk_workspace,
+-                    scores_out=scores_out,
+-                    block_lens_out=lengths_scratch[:rows],
++                    topk_tokens,
++                    width,
+                 )
+-            torch.ops._C.persistent_topk(
+-                logits,
+-                chunk_seq_lens,
+-                chunk_topk_indices,
+-                topk_workspace,
+-                topk_tokens,
+-                width,
+-            )
+ 
+         if decode_metadata.requires_padding:
+             unpacked = unpack_seq_triton(
+--- a/vllm/models/deepseek_v4_1/attention.py
++++ b/vllm/models/deepseek_v4_1/attention.py
+@@ -485,8 +485,12 @@
+             self.compressed_cache_prefix: str | None = _replace_layer_index(
+                 prefix, self.kv_source_layer_id
+             )
++            self._alias300=11<=layer_id<=13
++            if self._alias300:
++                assert not self.is_kv_source and self.kv_source_layer_id==8 and self.index_source_layer_id==8
++                self.compressed_cache_prefix=_replace_layer_index(prefix,14)
+             if (
+-                not self.is_kv_source
++                not self.is_kv_source and not self._alias300
+                 and self.compressed_cache_prefix not in self._static_forward_context
+             ):
+                 raise NotImplementedError(
+@@ -904,6 +908,7 @@
+         if self.is_kv_source:
+             return self.kv_cache
+         assert self.compressed_cache_prefix is not None
++        if getattr(self,'_alias300',False):return self._incoming300
+         source = self._static_forward_context[self.compressed_cache_prefix]
+         return source.kv_cache
+ 
+--- a/vllm/models/deepseek_v4_1/common/engram.py
++++ b/vllm/models/deepseek_v4_1/common/engram.py
+@@ -47,7 +47,7 @@
+     tensor_model_parallel_all_gather,
+ )
+ from vllm.logger import init_logger
+-from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.linear import ReplicatedLinear, ColumnParallelLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.utils import set_weight_attrs
+ from vllm.triton_utils import tl, triton
+@@ -914,9 +914,11 @@
+             cpu_offload=engram_config.cpu_offload if engram_config else True,
+         )
+         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+-        self.wkv = ReplicatedLinear(
++        self.wkv = ColumnParallelLinear(
+             n_hash_cols * layout.head_dim,
+             self.dim * (self.hc_mult + 1),
++            gather_output=False,
++            disable_tp=True,
+             bias=False,
+             quant_config=quant_config,
+             return_bias=False,
+@@ -978,6 +980,21 @@
+         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
+         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
+         the gate so those positions pass through untouched."""
++        if (not self.use_sequence_parallel and hidden_states.shape[0]>=1280
++                and not torch.compiler.is_compiling()):
++            from vllm.forward_context import get_forward_context,is_forward_context_available
++            if is_forward_context_available():
++                ctx=get_forward_context()
++                meta=ctx.attn_metadata
++                if isinstance(meta,dict):
++                    from vllm.models.deepseek_v4_1.nvidia.ced import CED_METADATA_KEY
++                    if getattr(meta.get(CED_METADATA_KEY),'p102_gate',False):
++                        from .p102_engram import eval_engram
++                        if not getattr(self,'_p102_note',False):
++                            import logging
++                            logging.getLogger(__name__).warning('p102 compact Engram active')
++                            self._p102_note=True
++                        return eval_engram(self,hidden_states,hash_ids,token_mask)
+         kv = self.wkv(self.embed(hash_ids).flatten(-2))
+         num_kv_tokens = hash_ids.shape[0]
+         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
+--- a/vllm/models/deepseek_v4_1/compressor.py
++++ b/vllm/models/deepseek_v4_1/compressor.py
+@@ -149,7 +149,7 @@
+         assert self.dtype == torch.float32
+         # Drafts + bonus token + the previous row, as a power of two >= 8.
+         rows_per_step = get_current_vllm_config().num_speculative_tokens + 2
+-        self.block_size = max(8, 1 << (rows_per_step - 1).bit_length())
++        self.block_size = max(16, 1 << (rows_per_step - 1).bit_length())
+ 
+     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+         # [B, H=1, N, C] -> [B, N, C]
+--- a/vllm/models/deepseek_v4_1/nvidia/ced.py
++++ b/vllm/models/deepseek_v4_1/nvidia/ced.py
+@@ -22,7 +22,10 @@
+         if getattr(hf_config, "vision_n_layers", 0) > 0
+         else 0
+     )
+-    return 128 + vision_tokens
++    # Cover the full local receptive field of all twenty decoder layers,
++    # with headroom for three SWA draft layers and seven proposals. The
++    # global MLA and indexer KV at layer 20 still cover the entire prompt.
++    return 3072 + vision_tokens
+ 
+ 
+ def validate_ced_config(vllm_config: Any, use_sequence_parallel: bool) -> None:
+@@ -77,8 +80,13 @@
+     if any(i >= 20 for i in getattr(hf, "engram_layer_ids", ())):
+         raise ValueError("CED decoder Engram replay is not implemented")
+     scheduler = vllm_config.scheduler_config
+-    if scheduler.max_num_batched_tokens < 128 * scheduler.max_num_seqs:
+-        raise ValueError("CED requires max_num_batched_tokens >= 128 * max_num_seqs")
++    if (scheduler.max_num_seqs != 1 or scheduler.max_num_batched_tokens != 4096
++            or list(hf.kv_source_layer_ids) != [2,8,14,20]
++            or list(hf.engram_layer_ids) != [1,14]
++            or hf.candidate_source_layer_id != 20 or hf.num_nextn_predict_layers != 3):
++        raise ValueError("p102 guarded replay only supports the validated text-only TP8 configuration.")
++    if scheduler.max_num_batched_tokens < 3072 * scheduler.max_num_seqs:
++        raise ValueError("CED requires max_num_batched_tokens >= 3072 * max_num_seqs")
+ 
+ 
+ @dataclass(frozen=True)
+--- a/vllm/models/deepseek_v4_1/nvidia/dspark.py
++++ b/vllm/models/deepseek_v4_1/nvidia/dspark.py
+@@ -340,6 +340,31 @@
+     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.markov_head.embed(token_ids)
+ 
++    def local_draft_candidates(self, hidden: torch.Tensor, local_k: int):
++        # Gather a shortlist from each vocabulary partition instead of V full logits.
++        from vllm.distributed import tensor_model_parallel_all_gather
++        layer = self.lm_head
++        scores = self.logits_processor(layer, self.model.norm(hidden), skip_gather=True)
++        pad = layer.shard_indices.num_org_vocab_padding
++        if pad:
++            scores[..., -pad:] = -float("inf")
++        assert scores.dtype == torch.bfloat16 and scores.shape[-1] < 32768
++        values, idx = scores.topk(local_k, dim=-1, sorted=False)
++        # A full BF16 score and a shard-local int16 ID in one 32-bit word.
++        pair = torch.stack((values.view(torch.int16), idx.to(torch.int16)), -1)
++        flat = pair.contiguous().view(torch.int32).squeeze(-1)
++        merged = tensor_model_parallel_all_gather(flat, dim=-1)
++        pairs = merged.contiguous().view(torch.int16).view(hidden.shape[0], -1, 2)
++        values = pairs[..., 0].contiguous().view(torch.bfloat16)
++        ids = pairs[..., 1].to(torch.int64)
++        global_ids = ids + self._draft_offsets
++        return values, global_ids
++
++    def apply_markov_bias_gathered(self, markov_embed, logits, values, index):
++        return self.model.markov_head.apply_bias_gathered(
++            markov_embed, logits, values, index, self.logits_processor.scale
++        )
++
+     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+         return self.model.markov_head.bias(markov_embed, self.logits_processor)
+ 
+--- a/vllm/models/deepseek_v4_1/nvidia/flashinfer_sparse.py
++++ b/vllm/models/deepseek_v4_1/nvidia/flashinfer_sparse.py
+@@ -326,6 +326,13 @@
+             global_cache.ndim != 3 or global_cache.shape[-1] != 288
+         ):
+             raise ValueError("V4.1 global cache must have 288-byte interleaved rows.")
++        _ticket328=None
++        if (not torch.compiler.is_compiling()and q.shape[0]>=33 and swa_slots.shape[1]==128
++                and global_cache is not None and global_slots is not None):
++            from vllm import p102_mixed328 as _mix328
++            _ticket328=_mix328.prepare(self,q,swa_cache,global_cache,swa_slots,global_slots,
++                                       positions,self.rotary_emb.cos_sin_cache,grouped_output,token_offset)
++            if _ticket328 is True:return
+         _native_mixed_attention(
+             q,
+             swa_cache,
+@@ -349,6 +356,7 @@
+             grouped_out=grouped_output,
+             token_offset=token_offset,
+         )
++        if _ticket328 is not None:_mix328.compare(_ticket328,grouped_output)
+ 
+     def forward_mqa(
+         self,
+--- a/vllm/models/deepseek_v4_1/nvidia/model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model.py
+@@ -225,7 +225,7 @@
+         )
+         if self.use_sequence_parallel:
+             self.attn.wo_b.reduce_results = False
+-        self.ffn = DeepseekV4MoE(
++        self.ffn = PPMissingLayer() if extract_layer_index(prefix)==20 else DeepseekV4MoE(
+             vllm_config,
+             prefix=f"{prefix}.ffn",
+             use_sequence_parallel=self.use_sequence_parallel,
+@@ -237,6 +237,12 @@
+         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+         self.hc_eps = config.hc_eps
+         self.hc_post_alpha = 2.0
++        import os
++        self._p102_fuse_mhc = (
++            os.environ.get("DS1214_FUSE_HC") == "1" and self.hc_sinkhorn_iters == 20
++            and self.hidden_size == 5120 and self.hc_mult == 4 and self.hc_eps == 1e-6
++            and self.rms_norm_eps == self.attn_norm.variance_epsilon == self.ffn_norm.variance_epsilon
++        )
+         mix_hc = (2 + self.hc_mult) * self.hc_mult
+         hc_dim = self.hc_mult * self.hidden_size
+         self.hc_attn_fn = nn.Parameter(
+@@ -334,6 +340,13 @@
+                     norm_weight=self.attn_norm.weight,
+                     norm_eps=self.attn_norm.variance_epsilon,
+                 )
++        elif (self._p102_fuse_mhc and self.engram is None and pre_mix is not None
++              and not self.use_sequence_parallel and 0 < x.shape[0] <= 8):
++            from .p102_mix import pair
++            residual, post_mix, res_mix, x, attn_pre = pair(
++                x, residual, post_mix, res_mix, self.hc_attn_fn, self.hc_attn_scale,
++                self.hc_attn_base, pre_mix, self.attn_norm.weight,
++                norm_eps=self.attn_norm.variance_epsilon, eps=self.hc_eps)
+         else:
+             residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
+             if self.engram is not None and engram_hashes is not None:
+@@ -367,21 +380,28 @@
+         if self.use_sequence_parallel:
+             x = sp_reduce_scatter(x)
+ 
+-        residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
+-        post_mix, res_mix, x, ffn_pre = mhc_pre_delayed_tilelang(
+-            residual,
+-            self.hc_ffn_fn,
+-            self.hc_ffn_scale,
+-            self.hc_ffn_base,
+-            self.rms_norm_eps,
+-            self.hc_eps,
+-            self.hc_eps,
+-            self.hc_post_alpha,
+-            self.hc_sinkhorn_iters,
+-            pre_mix=attn_pre,
+-            norm_weight=self.ffn_norm.weight,
+-            norm_eps=self.ffn_norm.variance_epsilon,
+-        )
++        if self._p102_fuse_mhc and not self.use_sequence_parallel and 0 < x.shape[0] <= 8:
++            from .p102_mix import pair
++            residual, post_mix, res_mix, x, ffn_pre = pair(
++                x, residual, post_mix, res_mix, self.hc_ffn_fn, self.hc_ffn_scale,
++                self.hc_ffn_base, attn_pre, self.ffn_norm.weight,
++                norm_eps=self.ffn_norm.variance_epsilon, eps=self.hc_eps)
++        else:
++            residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
++            post_mix, res_mix, x, ffn_pre = mhc_pre_delayed_tilelang(
++                residual,
++                self.hc_ffn_fn,
++                self.hc_ffn_scale,
++                self.hc_ffn_base,
++                self.rms_norm_eps,
++                self.hc_eps,
++                self.hc_eps,
++                self.hc_post_alpha,
++                self.hc_sinkhorn_iters,
++                pre_mix=attn_pre,
++                norm_weight=self.ffn_norm.weight,
++                norm_eps=self.ffn_norm.variance_epsilon,
++            )
+         x = self.ffn(x, input_ids)
+         return x, residual, post_mix, res_mix, ffn_pre
+ 
+@@ -456,11 +476,17 @@
+         else:
+             self.embed_tokens = PPMissingLayer()
+ 
+-        self.engram_layout = EngramLayout.from_config(config)
+-
++        # The upstream stage sends four streams with the actual L14 Engram
++        # injection already applied. No second lookup table or CPU pinning.
++        self.engram_layout = None
++        self._p102_after_engram=True
++
++        import os
++        if os.getenv("P102_TP2_LAB")!="YES" or get_tensor_model_parallel_world_size()!=2:
++            raise RuntimeError("Offline two-device stage benchmark only")
+         self.start_layer, self.end_layer, self.layers = make_layers(
+             config.num_hidden_layers,
+-            lambda prefix: DeepseekV4DecoderLayer(
++            lambda prefix: PPMissingLayer() if not (11<=int(prefix.rsplit(".",1)[-1])<=20) else DeepseekV4DecoderLayer(
+                 vllm_config,
+                 prefix=prefix,
+                 topk_indices_buffer=self.topk_indices_buffer,
+@@ -471,6 +497,7 @@
+             prefix=f"{prefix}.layers",
+         )
+ 
++        self.start_layer, self.end_layer = 11,21
+         # The n-gram hash needs a slot-keyed rolling store of compressed ids
+         # (chunked prefill / decode lookback); key it off the first local
+         # layer's sliding-window KV cache. Only PP ranks owning an engram
+@@ -562,6 +589,8 @@
+         if self.use_mega_moe:
+             input_ids = input_ids.to(torch.int64)
+ 
++        from .p102_trace14 import Probe
++        probe = Probe(positions)
+         # Engram n-gram hashes for the whole (flattened) batch, computed once
+         # on the full token stream — before any sequence-parallel sharding —
+         # and consumed by the engram layers (1 and 14) below. Skipped on
+@@ -614,94 +643,69 @@
+                             engram_hashes[:, engram.layer_hash_index]
+                         )
+ 
+-        full_num_tokens = positions.shape[0]
+-        if self.use_sequence_parallel:
+-            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+-                forward_context = get_forward_context()
+-                forward_context.is_padding = sp_padding_mask(
+-                    forward_context.is_padding, hidden_states
+-                )
+-            hidden_states = sp_shard(hidden_states)
+-            input_ids = sp_shard(input_ids)
+-
+-        residual, post_mix, res_mix = None, None, None
+-        pre_mix: torch.Tensor | None = None
+-        if not get_pp_group().is_first_rank:
+-            assert intermediate_tensors is not None
+-            pre_mix = intermediate_tensors["pre_mix"]
+-        aux_hidden_states: list[torch.Tensor] = []
+-        final_aux_recon: torch.Tensor | None = None  # avoid duplicate mhc_post call
+-        ced_step = None
+-        if self.ced_enabled and is_forward_context_available():
+-            metadata = get_forward_context().attn_metadata
+-            if isinstance(metadata, dict):
+-                ced_step = typing.cast(CEDStep | None, metadata.get(CED_METADATA_KEY))
+-        for idx, layer in enumerate(
+-            islice(self.layers, self.start_layer, self.end_layer),
+-            start=self.start_layer,
+-        ):
+-            if idx == 20 and ced_step is not None:
+-                boundary = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
+-                assert pre_mix is not None
+-                return self._forward_ced_decoder(
+-                    ced_step, boundary, pre_mix, input_ids, positions
+-                )
+-            hidden_states, residual, post_mix, res_mix, pre_mix = layer(
+-                hidden_states,
+-                positions,
+-                input_ids,
+-                pre_mix,
+-                post_mix,
+-                res_mix,
+-                residual,
+-                engram_hashes,
+-                engram_mask,
+-            )
+-            if idx + 1 in self.aux_hidden_state_layers:
+-                # Reconstruct the aux hidden state for draft models
+-                aux_recon = mhc_post_tilelang(
+-                    hidden_states, residual, post_mix, res_mix
+-                )
+-                aux_hidden_state = aux_recon.mean(dim=1)
+-                if self.use_sequence_parallel:
+-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
+-                aux_hidden_states.append(aux_hidden_state)
+-                final_aux_recon = aux_recon
+-        if layer is not None:
+-            # Reuse if the last layer was captured as an aux hidden state
+-            if self.end_layer in self.aux_hidden_state_layers:
+-                hidden_states = final_aux_recon
+-            else:
+-                hidden_states = mhc_post_tilelang(
+-                    hidden_states, residual, post_mix, res_mix
+-                )
+-
+-        if not get_pp_group().is_last_rank:
+-            return IntermediateTensors(
+-                {"hidden_states": hidden_states, "pre_mix": pre_mix}
+-            )
+-
+-        # MTP needs full HC states; otherwise collapse and normalize locally
+-        # before gathering to reduce communication.
+-        if self._mtp_hidden_buffer is not None:
+-            if self.use_sequence_parallel:
+-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+-            num_tokens = hidden_states.shape[0]
+-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+-
+-        # Collapse the hc copies with the pre-mix from the last layer's FFN
+-        # mixes — the mix the reference applies via
+-        # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
+-        assert pre_mix is not None
+-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+-        hidden_states = self.norm(hidden_states)
+-        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+-            # Without MTP, gather only the collapsed and normalized hidden states.
+-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+-        if len(aux_hidden_states) > 0:
+-            return hidden_states, aux_hidden_states
+-        return hidden_states
++        if self.use_sequence_parallel or input_ids is None:
++            raise RuntimeError("unsupported offline benchmark shape")
++        residual,post_mix,res_mix=None,None,None
++        # Synthetic four-stream boundary from real token embeddings for the
++        # cost screen. If available, use a captured Y7 synthetic-project cut.
++        hidden_states,pre_mix=probe.boundary(hidden_states)
++        if getattr(probe,'bypassed',False):
++            probe.finish(self)
++            return hidden_states[:,0].contiguous()
++        probe.mark()
++        block14=self.layers[14]
++        if block14.engram is not None and engram_hashes is not None:
++            hidden_states=block14.engram(hidden_states,
++                engram_hashes[:,block14.engram.layer_hash_index],engram_mask)
++        probe.mark()
++        # A 14 boundary already includes Engram. Only a newly shifted
++        # boundary needs its projection. Profile and warmup stay at 14.
++        split=getattr(probe,'depth305',14)
++        if split<14:
++            from vllm.utils.gpu_sync_debug import gpu_sync_allowed
++            from .p102_control305 import incoming305,project305
++            from .p102_weights305 import weights
++            from . import p102_tower_probe
++            with gpu_sync_allowed():
++                rows305=incoming305(self,p102_tower_probe._peer,probe,positions,weights)
++                from .p102_look333 import moment
++                moment(p102_tower_probe._peer,probe,1)
++        from .p102_overlap314 import use315,end315,encode314
++        plan314=use315(self,probe,split)
++        for idx in range(split,20):
++            if plan314 is not None and idx!=14:
++                if idx==15 or idx==split:
++                    hi=14 if idx<14 else 20
++                    hidden_states,residual,post_mix,res_mix,pre_mix=encode314(
++                        self,idx,hi,plan314,positions,input_ids,hidden_states,residual,post_mix,res_mix,pre_mix)
++                probe.mark()
++                continue
++            if idx==14 and split<14:
++                hidden_states=mhc_post_tilelang(hidden_states,residual,post_mix,res_mix)
++                hidden_states=project305(self,hidden_states,rows305)
++                residual,post_mix,res_mix=None,None,None
++                del rows305
++                with gpu_sync_allowed():moment(p102_tower_probe._peer,probe,2)
++            layer=self.layers[idx]
++            hidden_states,residual,post_mix,res_mix,pre_mix=layer(
++                hidden_states,positions,input_ids,pre_mix,post_mix,res_mix,
++                residual,None,None)
++            if split<14 and idx==14:
++                with gpu_sync_allowed():moment(p102_tower_probe._peer,probe,3)
++            probe.mark()
++        boundary=mhc_post_tilelang(hidden_states,residual,post_mix,res_mix)
++        source=self.layers[20]
++        _,_,normalized,_=mhc_pre_delayed_tilelang(
++            boundary,source.hc_attn_fn,source.hc_attn_scale,source.hc_attn_base,
++            source.rms_norm_eps,source.hc_eps,source.hc_eps,source.hc_post_alpha,
++            source.hc_sinkhorn_iters,pre_mix=pre_mix,norm_weight=source.attn_norm.weight,
++            norm_eps=source.attn_norm.variance_epsilon)
++        end315(probe,split)
++        if probe.active:source.attn.build_ced_global_kv(normalized,positions)
++        probe.mark()
++        probe.finish(self)
++        # Discarded by the benchmark. No token ever leaves this process.
++        return normalized
+ 
+     def _forward_ced_decoder(
+         self,
+@@ -963,7 +967,7 @@
+ 
+     def finalize_mega_moe_weights(self) -> None:
+         for layer in islice(self.layers, self.start_layer, self.end_layer):
+-            layer.ffn.finalize_mega_moe_weights()
++            if not isinstance(layer.ffn,PPMissingLayer):layer.ffn.finalize_mega_moe_weights()
+ 
+     def finalize_mhc_broadcast_weights(self) -> None:
+         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
+--- a/vllm/models/deepseek_v4_1/nvidia/model_state.py
++++ b/vllm/models/deepseek_v4_1/nvidia/model_state.py
+@@ -84,6 +84,9 @@
+         if self.ced_enabled and self.ced_tail is None:
+             raise RuntimeError("CED is enabled without its reserved tail state")
+         self._ced_request_slots: dict[str, int] = {}
++        self._p102_full: set[int] = set()
++        self._p102_segments=0
++        self._p102_gate=False
+         self._ced_prompt_lens: dict[int, int] = {}
+         self._ced_replay_starts: dict[int, int] = {}
+         self._ced_mm_ranges: dict[int, list[tuple[int, int]]] = {}
+@@ -100,11 +103,19 @@
+     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+         if self.ced_enabled:
+             sampling_params = new_req_data.sampling_params
+-            if (
++            # Ordinary short requests and requests for all prompt logits
++            # retain full decoder evaluation, including prompt supervision.
++            self._p102_full.discard(req_index)
++            opts=getattr(sampling_params,"extra_args",None) or {}
++            self._p102_gate=opts.get("p102_gate",0)==1
++            segments=opts.get("p102_segments",0)
++            self._p102_segments=segments if type(segments) is int and segments in (2,3) else 0
++            if (new_req_data.prompt_len <= 8192 or (
+                 sampling_params is not None
+-                and sampling_params.prompt_logprobs is not None
+-            ):
+-                raise ValueError("CED does not support prompt log probabilities")
++                and (sampling_params.prompt_logprobs is not None or
++                     (getattr(sampling_params,"extra_args",None) or {}).get("p102_full_prefill")==1)
++            )):
++                self._p102_full.add(req_index)
+             if new_req_data.prompt_embeds is not None:
+                 raise ValueError("CED does not support prompt embeddings")
+             if any(feature.modality != "image" for feature in new_req_data.mm_features):
+@@ -117,7 +128,7 @@
+                 for span in feature.mm_position.extract_embeds_range()
+             ]
+             replay_start = get_mm_safe_replay_start(
+-                new_req_data.prompt_len, 128, mm_ranges
++                new_req_data.prompt_len, 3072, mm_ranges
+             )
+             assert self.ced_tail is not None
+             if new_req_data.prompt_len - replay_start > self.ced_tail.window:
+@@ -140,6 +151,7 @@
+         if self.ced_enabled and slot is not None:
+             assert self.ced_tail is not None
+             self.ced_tail.reset(slot)
++            self._p102_full.discard(slot)
+             self._ced_prompt_lens.pop(slot, None)
+             self._ced_replay_starts.pop(slot, None)
+             self._ced_mm_ranges.pop(slot, None)
+@@ -262,7 +274,7 @@
+             for i in range(input_batch.num_reqs)
+         )
+         assert self.ced_tail is not None
+-        plan = plan_ced_step(requests, cache_window=self.ced_tail.window)
++        plan = plan_ced_step(requests, window=3072, cache_window=self.ced_tail.window)
+         if (
+             plan.num_decoder_tokens
+             > self.vllm_config.scheduler_config.max_num_batched_tokens
+@@ -406,10 +418,20 @@
+             kv_cache_config,
+             for_capture,
+         )
+-        if self.ced_enabled and input_batch.has_prefill and not for_capture:
++        if (self.ced_enabled and input_batch.has_prefill and not for_capture
++                and input_batch.num_reqs == 1 and int(input_batch.idx_mapping_np[0]) not in self._p102_full):
+             attn_metadata[CED_METADATA_KEY] = self._build_ced_step(
+                 input_batch, block_tables, attn_groups, kv_cache_config
+             )
++            if self._p102_gate:
++                attn_metadata[CED_METADATA_KEY].p102_gate=True
++            if self._p102_segments:
++                from .p102_lanes import attach
++                attach(self,attn_metadata[CED_METADATA_KEY],input_batch,block_tables,
++                    slot_mappings,attn_groups,kv_cache_config,self._p102_segments)
++        if not for_capture and not self.ced_enabled and input_batch.has_prefill:
++            from .p102_overlap314 import attach314
++            attach314(self,attn_metadata,input_batch,block_tables,slot_mappings,attn_groups,kv_cache_config)
+         return attn_metadata
+ 
+     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+--- a/vllm/models/deepseek_v4_1/nvidia/vl_model.py
++++ b/vllm/models/deepseek_v4_1/nvidia/vl_model.py
+@@ -330,6 +330,9 @@
+         # contiguous block (AutoWeightsLoader delegates per contiguous group,
+         # and the child's load_weights finalizes fused expert weights, which
+         # must not run on a partially loaded model).
++        weights=((name,weight)for name,weight in weights
++                 if name in ("norm.weight","head.weight","embed.weight") or
++                 (name.startswith("layers.") and ".engram."not in name and 11<=int(name.split(".")[1])<=20 and not name.startswith("layers.20.ffn.")))
+         mapped = sorted(self.hf_to_vllm_mapper.apply(weights), key=lambda x: x[0])
+         loader = AutoWeightsLoader(self)
+         loaded_params = loader.load_weights(mapped)
+--- a/vllm/renderers/deepseek_v4.py
++++ b/vllm/renderers/deepseek_v4.py
+@@ -29,6 +29,13 @@
+             self._apply_chat_template, executor=self._executor
+         )
+ 
++    def _tokenize_prompt(self, prompt, params):
++        get_cache=getattr(self.get_tokenizer(), "_p102_verified_boundary", None)
++        cache=get_cache() if get_cache is not None else None
++        if cache is None:
++            return super()._tokenize_prompt(prompt,params)
++        return cache.online(super()._tokenize_prompt,self._build_tokens_prompt,prompt,params)
++
+     def _apply_chat_template(self, *args, **kwargs):
+         return self.get_tokenizer().apply_chat_template(*args, **kwargs)
+ 
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -49,6 +49,23 @@
+     """Wrap an HF tokenizer with the V4.1 prompt encoder."""
+     wrapped = copy.copy(tokenizer)
+     added_vocab = tokenizer.get_added_vocab()
++    prefix_cache = None
++    import os
++    if os.environ.get('P102_TOKEN_CACHE')=='1':
++        from pathlib import Path
++        from hashlib import sha256
++        from .p102_boundary import BoundaryCache
++        # Only enable this split for the exact verified tokenizer files.
++        path=Path(str(getattr(tokenizer,'name_or_path','')))
++        try:
++            if (path.is_absolute()
++                    and sha256((path/'tokenizer.json').read_bytes()).hexdigest()
++                        == 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b'
++                    and sha256((path/'tokenizer_config.json').read_bytes()).hexdigest()
++                        == '6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547'):
++                prefix_cache=BoundaryCache(tokenizer)
++        except OSError:
++            pass
+ 
+     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
+         def apply_chat_template(
+@@ -97,12 +114,17 @@
+                     for key in ("truncation", "max_length")
+                     if key in kwargs
+                 }
++                if prefix_cache is not None and thinking:
++                    return prefix_cache.encode(self,prompt,tokenizer_kwargs)
+                 return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+             return prompt
+ 
+         def num_special_tokens_to_add(self) -> int:
+             return len(self.encode(""))
+ 
++        def _p102_verified_boundary(self):
++            return prefix_cache
++
+         def get_added_vocab(self) -> dict[str, int]:
+             return added_vocab.copy()
+ 
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -1231,27 +1231,44 @@
+                 request_offset=num_decodes,
+             )
+ 
+-            chunks = []
+-            for req_slice, query_slice in chunk_specs:
+-                metadata = build_prefill_chunk_metadata(
+-                    req_slice.start,
+-                    req_slice.stop,
+-                    query_start_loc,
+-                    query_start_loc_cpu,
+-                    seq_lens,
+-                    compressed_seq_lens,
+-                    compressed_seq_lens_cpu,
+-                    indexer_block_table,
+-                    self.compress_ratio,
+-                    query_slice=query_slice,
+-                    skip_kv_gather=query_slice.start > 0,
+-                    dcp_rank=self.dcp_rank,
+-                    dcp_world_size=self.dcp_world_size,
+-                    cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+-                )
+-                # Skip when total_seq_lens is 0 (i.e., no compressed token).
+-                if metadata is not None:
+-                    chunks.append(metadata)
++            if num_reqs==1 and num_prefills==1 and num_decodes==0 and len(chunk_specs)>1:
++                from vllm.p102_views356 import for_worker
++                plan=for_worker(num_tokens,int(compressed_seq_lens_cpu[0]),max_logits_bytes//4,self.compress_ratio)
++                if plan is not None:
++                    chunk_specs=plan
++            chunks = None
++            if num_reqs==1 and num_prefills==1 and num_decodes==0 and len(chunk_specs)>1:
++                from vllm.p102_meta352 import worker, count
++                peer=worker(num_tokens)
++                if peer is not None:
++                    from vllm.p102_single288 import single288
++                    chunks=single288(DeepseekV32IndexerPrefillChunkMetadata,self.__class__.__name__,
++                        self.dcp_world_size,self.pcp_world_size,self.compress_ratio,
++                        num_tokens,chunk_specs,query_start_loc,query_start_loc_cpu,seq_lens,
++                        compressed_seq_lens,compressed_seq_lens_cpu,indexer_block_table,True)
++                    if chunks is not None:count(peer,0,len(chunks))
++            if chunks is None:
++                chunks = []
++                for req_slice, query_slice in chunk_specs:
++                    metadata = build_prefill_chunk_metadata(
++                        req_slice.start,
++                        req_slice.stop,
++                        query_start_loc,
++                        query_start_loc_cpu,
++                        seq_lens,
++                        compressed_seq_lens,
++                        compressed_seq_lens_cpu,
++                        indexer_block_table,
++                        self.compress_ratio,
++                        query_slice=query_slice,
++                        skip_kv_gather=query_slice.start > 0,
++                        dcp_rank=self.dcp_rank,
++                        dcp_world_size=self.dcp_world_size,
++                        cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
++                    )
++                    # Skip when total_seq_lens is 0 (i.e., no compressed token).
++                    if metadata is not None:
++                        chunks.append(metadata)
+             prefill_metadata = DeepseekV32IndexerPrefillMetadata(
+                 chunks,
+                 max_prefill_seq_len=(
+--- a/vllm/v1/attention/backends/mla/sparse_swa.py
++++ b/vllm/v1/attention/backends/mla/sparse_swa.py
+@@ -555,6 +555,15 @@
+             )
+         )
+ 
++        if num_prefills==1 and num_decodes==0 and self.swa_index_width==self.window_size:
++            from vllm.p102_meta352 import worker, count
++            peer=worker(num_prefill_tokens)
++            if peer is not None:
++                from vllm.p102_single294 import build294
++                fast=build294(self,common_attn_metadata,DeepseekSparseSWAMetadata)
++                if fast is not None:
++                    count(peer,1,1)
++                    return fast
+         # NOTE: Ensure all metadata tensors maintain fixed memory addresses
+         # for CUDA graph compatibility.
+         token_to_req_indices = common_attn_metadata.token_to_req_indices(
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -70,7 +70,7 @@
+ 
+ logger = init_logger(__name__)
+ 
+-_CED_PREFIX_REPLAY_WINDOW = 128
++_CED_PREFIX_REPLAY_WINDOW = 3072
+ 
+ 
+ def _cap_ced_replay_chunk(
+@@ -82,7 +82,15 @@
+     """Keep CED recomputation on one side of the original prompt boundary."""
+     prompt_end = request.num_prompt_tokens
+     if num_computed_tokens < prompt_end:
+-        num_new_tokens = min(num_new_tokens, prompt_end - num_computed_tokens)
++        remaining = prompt_end - num_computed_tokens
++        num_new_tokens = min(num_new_tokens, remaining)
++        # End with at least a whole dependency span in one encoder chunk, so
++        # every decoder SWA page is still owned. Chunk boundaries stay aligned.
++        if (0 < remaining - num_new_tokens < _CED_PREFIX_REPLAY_WINDOW
++                and remaining > _CED_PREFIX_REPLAY_WINDOW):
++            cap = (remaining - _CED_PREFIX_REPLAY_WINDOW) // 128 * 128
++            if cap and remaining >= 4097 and prompt_end > 8192:
++                num_new_tokens = min(num_new_tokens, cap)
+         if (
+             decoder_budget is not None
+             and _ced_decoder_token_count(request, num_computed_tokens, num_new_tokens)
+@@ -2064,6 +2072,12 @@
+             structured_output_request_ids,
+             scheduler_output.scheduled_spec_decode_tokens,
+         )
++        # A full row allows every vocabulary entry. Skip only an identity
++        # operation, after generating the exact masks for every draft and
++        # bonus token, including draft windows spanning the end of reasoning.
++        if (bitmask is not None and bitmask.dtype.name=="int32"
++                and bitmask.size>0 and (bitmask==-1).all()):
++            return None
+         return GrammarOutput(structured_output_request_ids, bitmask)
+ 
+     def update_from_output(
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -1012,13 +1012,13 @@
+ 
+     async def start_profile(self, profile_prefix: str | None = None) -> None:
+         coros = [self.engine_core.profile_async(True, profile_prefix)]
+-        if self.profiler is not None:
++        if getattr(self, "profiler", None) is not None:
+             coros.append(asyncio.to_thread(self.profiler.start))
+         await asyncio.gather(*coros)
+ 
+     async def stop_profile(self) -> None:
+         coros = [self.engine_core.profile_async(False)]
+-        if self.profiler is not None:
++        if getattr(self, "profiler", None) is not None:
+             coros.append(asyncio.to_thread(self.profiler.stop))
+         await asyncio.gather(*coros)
+ 
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -215,6 +215,9 @@
+ 
+         unsupported = None
+         if isinstance(params, SamplingParams) and params.prompt_logprobs is not None:
++            # These requests are explicitly sent to the ordinary full decoder.
++            if decoder_input["type"] == "token":
++                return
+             unsupported = "prompt log probabilities"
+         elif decoder_input["type"] == "embeds":
+             unsupported = "prompt embeddings"
+@@ -230,7 +233,7 @@
+                 prompt_len = len(decoder_input["prompt_token_ids"])
+                 replay_start = get_mm_safe_replay_start(
+                     prompt_len,
+-                    128,
++                    3072,
+                     (span for image in images for span in image.extract_embeds_range()),
+                 )
+                 scheduler = self.scheduler_config
+@@ -423,6 +426,9 @@
+         if isinstance(params, SamplingParams):
+             # TODO: can we avoid cloning here in multiproc case?
+             sampling_params = params.clone()
++            if prompt_token_ids is not None:
++                from .p102_request import decide
++                decide(sampling_params,len(prompt_token_ids))
+             # If unset max tokens, then generate up to the max_model_len.
+             if sampling_params.max_tokens is None:
+                 seq_len = length_from_prompt_token_ids_or_embeds(
+--- a/vllm/v1/structured_output/__init__.py
++++ b/vllm/v1/structured_output/__init__.py
+@@ -33,6 +33,41 @@
+ logger = init_logger(__name__)
+ 
+ 
++def _p102_engine(reasoner):
++    # The engine below is the only parser for which this summary is valid.
++    # All other dialects still receive the complete original sequence.
++    if reasoner is not None and type(reasoner).__name__=="DeepSeekV41ParserReasoningAdapter":
++        from vllm.parser.engine.registered_adapters import DeepSeekV41ParserReasoningAdapter
++        from vllm.parser.engine.parser_engine import ParserEngine
++        from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
++        from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
++        if (type(reasoner) is DeepSeekV41ParserReasoningAdapter
++                and type(reasoner).is_reasoning_end_streaming is ReasoningParser.is_reasoning_end_streaming
++                and type(reasoner).is_reasoning_end is ParserEngineReasoningAdapter.is_reasoning_end):
++            engine = reasoner._parser_engine
++            if (type(engine).is_reasoning_end is ParserEngine.is_reasoning_end
++                    and engine._reasoning_end_token_id is not None):
++                return engine
++    return None
++
++def _p102_history(reasoner,request):
++    engine=_p102_engine(reasoner)
++    if engine is None:
++        return list(request.all_token_ids)
++    # The parser inspects only the last end, start or turn boundary. On a
++    # non-empty draft suffix its first such token, read in reverse, always
++    # wins. If there is none, the prefix state's boolean fully determines
++    # the answer. This summary is used ONLY for the temporary draft window.
++    history=getattr(request,'_all_token_ids',request.all_token_ids)
++    if history and engine.is_reasoning_end(history):
++        return [engine._reasoning_end_token_id]
++    return []
++
++def _p102_ended(reasoner,request,all_ids,new_ids):
++    engine=_p102_engine(reasoner)
++    if engine is None:return reasoner.is_reasoning_end_streaming(all_ids,new_ids)
++    return engine.is_reasoning_end(getattr(request,'_all_token_ids',all_ids))
++
+ class StructuredOutputManager:
+     """Engine-level manager for structured output requests."""
+ 
+@@ -310,7 +345,7 @@
+                         and not apply_bitmask
+                     ):
+                         if simulated_buf is None:
+-                            history = list(request.all_token_ids)
++                            history = _p102_history(reasoner,request)
+                             history_len = len(history)
+                             simulated_buf = history + list(req_tokens)
+                         simulated = simulated_buf[: history_len + i + 1]
+@@ -440,7 +475,7 @@
+                 else max(len(all_token_ids) + delta_from, 0)
+             )
+             delta_ids = itertools.islice(all_token_ids, start, None)
+-        if reasoner.is_reasoning_end_streaming(all_token_ids, delta_ids):
++        if _p102_ended(reasoner,request,all_token_ids,delta_ids):
+             structured_req.reasoning_ended = True
+ 
+             # Record the boundary so the scheduler can exclude reasoning tokens.
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1075,6 +1075,9 @@
+             req_index = self.req_states.req_id_to_index[req_id]
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
++                # This server admits one sequence. Reset on every new request.
++                opts = getattr(sampling_params,"extra_args",None) or {}
++                self.adaptive_verification._p102_test_budget = opts.get("p102_draft_budget")
+ 
+             if self.pooling_runner is not None:
+                 assert new_req_data.pooling_params is not None
+@@ -1465,7 +1468,54 @@
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model.compute_logits(sample_hidden_states)
++            # Single-sequence greedy speculative verification only uses the
++            # winning id on each row. All other requests retain normal logits.
++            import os
++            use_local = (
++                os.environ.get("DS1214_LOCAL_GREEDY") == "1"
++                and input_batch.num_reqs == 1
++                and input_batch.num_draft_tokens > 0
++                and self.rejection_sampler is not None
++                and self.sampler is not None
++                and self.sampler.trace_replay_state is None
++                and not self.sampler.compute_nans
++                and grammar_output is None
++                and hasattr(self.model, "language_model")
++            )
++            if use_local:
++                slot = int(input_batch.idx_mapping_np[0])
++                use_local = (
++                    slot >= 0 and not self.sampler.needs_logits_processing[slot]
++                    and self.sampler.sampling_states.temperature.np[slot] == 0
++                    and self.sampler.get_logprobs_dims(input_batch.idx_mapping_np) is None
++                )
++            if use_local:
++                lm = self.model.language_model
++                best = lm.logits_processor.get_top_tokens(lm.lm_head, sample_hidden_states)
++                # The complete target head above provides the globally winning
++                # token at every proposed position. For a non-processed greedy
++                # singleton, verify exact prefix agreement without reconstructing
++                # 129,280 logits. Run the full sampler once first on every rank.
++                if (os.environ.get("P102_FAST_VERIFY")=="1"
++                        and getattr(self,"_ds1214_checked",False)
++                        and self.rejection_sampler.synthetic_conditional_rates is None
++                        and best.is_contiguous()
++                        and best.numel()==input_batch.num_draft_tokens+1
++                        and input_batch.input_ids.is_contiguous()
++                        and input_batch.logits_indices.is_contiguous()
++                        and self.rejection_sampler.num_speculative_steps<=15):
++                    from vllm.v1.worker.gpu.spec_decode.p102_verified import verify
++                    result=verify(best,input_batch,self.sampler,self.rejection_sampler.num_speculative_steps)
++                    return result,result.num_sampled,result.num_rejected
++                logits = sample_hidden_states.new_full((best.numel(), self.vocab_size), -float("inf"))
++                logits.scatter_(1, best.view(-1, 1), 0.0)
++                if not getattr(self, "_ds1214_checked", False):
++                    reference = self.model.compute_logits(sample_hidden_states)
++                    torch._assert_async(torch.all(reference.argmax(-1) == best), "greedy TP mismatch")
++                    self._ds1214_checked = True
++                    logger.info("p102: greedy TP verification compared against dense logits")
++            else:
++                logits = self.model.compute_logits(sample_hidden_states)
+ 
+         if grammar_output is not None:
+             # Apply grammar bitmask to the logits in-place.
+--- a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
++++ b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+@@ -329,6 +329,11 @@
+             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
+         }
+         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
++        opt = getattr(self, "_p102_test_budget", None)
++        if opt is not None and num_reqs == 1 and self.req_states.max_num_reqs == 1:
++            from .p102_budget import choose
++            draft_budget = choose(opt, max_draft_budget, costs,
++                num_tokens_to_estimated_accepted_tokens, draft_budget)
+         self._batch_budget = (
+             num_drafts_per_req,
+             num_non_draft_tokens_per_req,
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -25,6 +25,7 @@
+ 
+ from typing import Any
+ 
++import os
+ import torch
+ 
+ from vllm.config import VllmConfig
+@@ -93,6 +94,15 @@
+         target_attn_layer_names: set[str],
+     ) -> torch.nn.Module:
+         model = load_dspark_model(target_model, self.vllm_config)
++        import os
++        local_k = int(os.environ.get("DS1214_DRAFT_LOCAL_K", "0"))
++        if local_k:
++            assert hasattr(model, "local_draft_candidates") and model.lm_head.tp_size == 8
++            assert model.config.vocab_size == 129280 and model.lm_head.weight.shape[0] == 16160
++            assert model.logits_processor.scale == 1.0
++            self._draft_topk = local_k
++            model._draft_offsets = torch.arange(8, device=model.lm_head.weight.device, dtype=torch.long).repeat_interleave(local_k) * 16160
++
+         # Reduced draft vocab: probabilistic rejection sampling indexes draft
+         # logits by target id, so precompute the draft->target column map and a
+         # scratch buffer to scatter logits into target vocab before sampling.
+@@ -275,13 +285,19 @@
+         n_spec = self.num_speculative_steps
+         num_sample = num_reqs * n_spec
+         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+-        base_logits = self.model.compute_draft_logits(sample_hidden)
+-        base_logits = base_logits.view(num_reqs, n_spec, -1)
+-        base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
+-        # Reuse the dense backbone output as the normal sampler's input. Fill
+-        # once for all positions, then scatter only the corrected candidates
+-        # during the sequential loop.
+-        base_logits.fill_(float("-inf"))
++        if hasattr(self.model, "_draft_offsets"):
++            base_values, draft_indices = self.model.local_draft_candidates(sample_hidden, self._draft_topk)
++            base_values = base_values.view(num_reqs, n_spec, -1)
++            draft_indices = draft_indices.view(num_reqs, n_spec, -1)
++            base_logits = torch.full(
++                (num_reqs, n_spec, self.model.config.vocab_size),
++                -float("inf"), device=sample_hidden.device, dtype=base_values.dtype,
++            )
++        else:
++            base_logits = self.model.compute_draft_logits(sample_hidden)
++            base_logits = base_logits.view(num_reqs, n_spec, -1)
++            base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
++            base_logits.fill_(float("-inf"))
+         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
+         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
+         confidence_markov_embeds = []
+@@ -291,16 +307,33 @@
+             markov_embed = self.model.markov_embed(prev)
+             if self.enable_adaptive_verification:
+                 confidence_markov_embeds.append(markov_embed)
+-            logits_i = self.model.apply_markov_bias_gathered(
+-                markov_embed,
+-                base_logits[:, i],
+-                base_values[:, i],
+-                draft_indices[:, i],
+-            )
+-            draft_sampled_i = self._sample_logits(
+-                logits_i, idx_map[:, i], sample_pos[:, i], i
+-            )
+-            self.draft_tokens[:num_reqs, i] = draft_sampled_i
++            draft_sampled_i = None
++            logits_i = None
++            if (os.environ.get("P102_MARKOV") == "1"
++                    and num_reqs == 1 and n_spec == 7
++                    and self._draft_topk == 128
++                    and self.draft_logits is not None and self._d2t_scatter_index is None
++                    and hasattr(self.model, "_draft_offsets")
++                    and hasattr(self.model.model, "markov_head")):
++                from .p102mark import fast
++                from .p102sample import sparse
++                logits_i = fast(self.model.model.markov_head.markov_w2.weight,
++                    markov_embed,base_logits[:,i],base_values[:,i],draft_indices[:,i],
++                    self.model.logits_processor.scale)
++                if logits_i is not None:
++                    draft_sampled_i = sparse(logits_i,draft_indices[:,i],idx_map[:,i],
++                        self.temperature,self.seeds,sample_pos[:,i],self.draft_logits,
++                        i,self.use_fp64_gumbel,self.draft_tokens[:num_reqs,i])
++            if i == 0 and not getattr(self, "_p102_noted", False):
++                logger.info("p102: compact DSpark proposal kernels = %s",draft_sampled_i is not None)
++                self._p102_noted = True
++            if logits_i is None:
++                logits_i = self.model.apply_markov_bias_gathered(
++                    markov_embed,base_logits[:,i],base_values[:,i],draft_indices[:,i])
++            if draft_sampled_i is None:
++                draft_sampled_i = self._sample_logits(
++                    logits_i,idx_map[:,i],sample_pos[:,i],i)
++                self.draft_tokens[:num_reqs,i] = draft_sampled_i
+             prev = draft_sampled_i
+ 
+         if self.enable_adaptive_verification:

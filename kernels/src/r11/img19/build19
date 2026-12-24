@@ -1,0 +1,41 @@
+#!/bin/bash
+set -eu
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/img19"
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+opts=(-arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion -I../pins -I../history18 --threads 2 --ptxas-options=-v -Xcompiler=-fPIC)
+python3 - <<'PY'
+from pathlib import Path as P
+root=P('../history18')
+a=(root/'traffic.cu').read_text()
+s='if(*books.enabled&&((*active)&4))history_read(weights,blockIdx.x-ntile,gridDim.x-ntile,books);'
+assert a.count(s)==1
+b=a.replace(s,'''unsigned policy=unsigned(*books.enabled);
+        if(policy&&((*active)&4)){
+            ReadBook18 local=books;
+            // The predictor always produces five in-range expert indices.
+            // Only immutable extra L2 reads are changed, never routing.
+            if((policy&255u)==2u) {local.count=5;local.down=5;}
+            else if((policy&255u)==3u) {local.count=3;local.down=3;}
+            else if((policy&255u)==4u) {local.count=5;local.down=0;}
+            else if((policy&255u)==5u) {local.count=0;local.down=0;}
+            history_read(weights,blockIdx.x-ntile,gridDim.x-ntile,local);
+        }''')
+assert a[a.index('    int tx=threadIdx.x;'):]==b[b.index('    int tx=threadIdx.x;'):]
+P('traffic19.cu').write_text(b)
+q=(root/'pair.cuh').read_text()
+assert q.count('count>0?1:0')==1
+P('pair.cuh').write_text(q.replace('count>0?1:0','count>0?(test==8?1:test):0'))
+P('pairs19.cu').write_text((root/'pairs.cu').read_text())
+PY
+nice -n 17 "$nv" "${opts[@]}" -c traffic19.cu -o traffic19.o >build19_compile.log 2>&1
+nice -n 17 "$nv" "${opts[@]}" --shared ../history18/pending.o traffic19.o "$src/wavecpu.o" -o librecent.next.so -lpthread
+mv -T librecent.next.so librecent.so
+weights=../../vr18vl/vllm/model_executor
+proj=$weights/kernels/linear/mxfp8/libmx.so
+gate=$weights/layers/fused_moe/router/libdirect.so
+nice -n 17 "$nv" -arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion -I../pins -I../history18 --threads 2 pairs19.cu ../pins/select.o "$src/wavecpu.o" "$proj" "$gate" -o pair19.next -lpthread -ldl
+mv -T pair19.next pair19
+sha256sum pair19 librecent.so
+

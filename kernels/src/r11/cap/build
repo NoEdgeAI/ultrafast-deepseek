@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/cap"
+python3 generate.py
+nice -n 19 /usr/local/cuda/bin/nvcc -arch=sm_89 -std=c++17 -O3 --shared -Xcompiler=-fPIC -Xptxas=-v tail.cu -o libcap.so
+sha256sum libcap.so

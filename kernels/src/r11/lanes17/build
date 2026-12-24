@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/lanes17"
+python3 test.py
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+f=(-arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion --threads 2)
+nice -n 17 "$nv" "${f[@]}" -Xcompiler=-fPIC --ptxas-options=-v -c regular.cu -o regular.o
+nice -n 17 "$nv" "${f[@]}" bench.cu regular.o "$src/wavecpu.o" -o trial -lpthread
+sha256sum trial

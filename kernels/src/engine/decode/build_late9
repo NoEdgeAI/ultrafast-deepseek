@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+/usr/local/cuda/bin/nvcc -arch=sm_89 -std=c++17 -O3 -Xcompiler=-fPIC --shared -Xptxas -v late9.cu -o liblate9.so

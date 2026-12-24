@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/mat"
+nice -n 16 /usr/local/cuda/bin/nvcc -arch=sm_89 -std=c++17 -O3 -Xcompiler=-fPIC -Xptxas=-v --shared material.cu -o libmat14.next.so
+mv -T libmat14.next.so libmat14.so
+sha256sum libmat14.so

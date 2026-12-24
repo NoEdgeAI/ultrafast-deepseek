@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/moe18"
+python3 build.py
+root="${ULTRAFAST_KERNEL_ROOT:-$PWD}/vr4/csrc"
+torch_path="${ULTRAFAST_VLLM_BUILD:-$PWD}/env/lib/python3.12/site-packages/torch/include"
+src=../../engine/decode
+sha256sum "$src"/short_marlin.cuh "$src"/short.cu "$src"/libshort.so lab18.cu lab18.cuh >before.sha256
+nice -n 17 /usr/local/cuda/bin/nvcc -arch=sm_89 -O3 --expt-relaxed-constexpr --extended-lambda --threads 2 -std=c++17 -I"$root" -I"$torch_path" --shared -Xcompiler=-fPIC --ptxas-options=-v lab18.cu -o lib18.next.so
+sha256sum -c before.sha256
+mv -T lib18.next.so lib18.so
+sha256sum lib18.so

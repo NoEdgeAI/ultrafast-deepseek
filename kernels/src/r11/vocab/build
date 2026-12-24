@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/vocab"
+umask 077
+nice -n 16 /usr/local/cuda/bin/nvcc -O3 -std=c++17 -I../mat -arch=sm_89 -Xcompiler=-fPIC --shared -Xptxas=-v lossless.cu -o libhead.so
+sha256sum libhead.so

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/scan17"
+python3 generate.py
+src=../../engine/decode
+nv=/usr/local/cuda/bin/nvcc
+weights=../../vr16/vllm/model_executor
+proj=$weights/kernels/linear/mxfp8/libmx.so
+gate=$weights/layers/fused_moe/router/libdirect.so
+nice -n 17 "$nv" -arch=sm_89 -O3 -std=c++17 -I"$src" -I../fusion -I../pins --threads 2 tune.cu ../pins/select.o "$src/wavecpu.o" "$proj" "$gate" -o trial -lpthread -ldl
+sha256sum trial

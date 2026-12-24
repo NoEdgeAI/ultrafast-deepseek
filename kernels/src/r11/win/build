@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/win"
+lib="${ULTRAFAST_KERNEL_ROOT:-$PWD}/vr13/vllm_sm80/distributed"
+nv=/usr/local/cuda/bin/nvcc
+flags=(-O3 -arch=sm_89 -std=c++17)
+nice -n 16 "$nv" "${flags[@]}" --shared -Xcompiler=-fPIC choose.cu -o libpick14.so
+nice -n 16 "$nv" "${flags[@]}" -L"$lib" -lp102link -Xlinker=-rpath -Xlinker="$lib" bench.cu -o test
+sha256sum test libpick14.so

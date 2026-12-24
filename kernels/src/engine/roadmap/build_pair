@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+/usr/local/cuda/bin/nvcc --shared -Xcompiler=-fPIC -std=c++17 -O3 -arch=sm_89 pair.cu -o libpair.so

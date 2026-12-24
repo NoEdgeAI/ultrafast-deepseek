@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/mar"
+root="${ULTRAFAST_KERNEL_ROOT:-$PWD}/vr4/csrc"
+torch_path="${ULTRAFAST_VLLM_BUILD:-$PWD}/env/lib/python3.12/site-packages/torch/include"
+src=../../engine/decode
+sha256sum "$src"/short_marlin.cuh "$src"/libshort.so tune.cu >before.sha256
+nice -n 15 /usr/local/cuda/bin/nvcc -arch=sm_89 -O3 --expt-relaxed-constexpr --extended-lambda --threads 2 -std=c++17 -I"$src" -I"$root" -I"$torch_path" --shared -Xcompiler=-fPIC --ptxas-options=-v tune.cu -o libtune.next.so
+sha256sum -c before.sha256
+mv -T libtune.next.so libtune.so
+sha256sum libtune.so

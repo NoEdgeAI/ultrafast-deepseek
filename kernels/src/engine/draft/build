@@ -1,0 +1,4 @@
+#!/bin/bash
+set -e
+cd "$(dirname "$0")"
+/usr/local/cuda/bin/nvcc -O3 -arch=sm_89 -std=c++17 --ptxas-options=-v -Xcompiler=-fPIC -shared mark.cu -o libp102mark.so

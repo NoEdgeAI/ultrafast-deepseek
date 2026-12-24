@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+cp ../link.h ../bulk.cu .
+cat ../link.cpp ../dual/dualsum.inc >link.cpp
+sed -i 's/if(__rdtsc()<=end_spin)_mm_pause();else usleep(40);/if(__rdtsc()<=end_spin)_mm_pause();else if(__rdtsc()<end_spin+600000000)_mm_pause();else usleep(1600);/' link.cpp
+sed -i 's/else if(__rdtsc()<end_spin+600000000)_mm_pause()/else if(__rdtsc()<end_spin+600000000)usleep(60)/' link.cpp
+cat ../numa/xfer.cu ../engram/exchange.inc >xfer.cu
+export PATH=/usr/local/cuda/bin:$PATH
+g++ -std=c++17 -fPIC -O3 -pthread -march=${CPU_ARCH:-native} -ffp-contract=off -Wall -c link.cpp -o link.o
+for n in bulk xfer;do nvcc -std=c++17 -Xcompiler=-fPIC -O3 -arch=sm_89 -c "$n.cu" -o "$n.o";done
+nvcc -std=c++17 -Xcompiler=-fPIC -O3 -arch=sm_89 -shared link.o xfer.o bulk.o -o libbridge.so

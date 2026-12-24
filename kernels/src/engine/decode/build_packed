@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+python3 packed_ar_test.py
+test -s base.cuh
+test -s wavecpu.o
+nv=/usr/local/cuda/bin/nvcc
+"$nv" -arch=sm_89 --threads 3 -O3 -Xcompiler=-fPIC -std=c++17 -c packed_ar.cu -o packed_ar.o
+"$nv" -arch=sm_89 --shared packed_ar.o wavecpu.o -o libpacked_ar.so -lpthread
+"$nv" -arch=sm_89 -O3 -std=c++17 packed_ar_test.cu packed_ar.o wavecpu.o -o packed_ar_test -lpthread
+

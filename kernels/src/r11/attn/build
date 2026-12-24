@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+base="${ULTRAFAST_VLLM_BUILD:-$PWD}/env/lib/python3.12/site-packages/flashinfer/data/include/flashinfer/attention"
+python3 generate.py "$base"
+/usr/local/cuda/bin/nvcc -arch=sm_89 -O3 --use_fast_math -shared -Xcompiler=-fPIC -std=c++17 -I"$base" reduce.cu -o libattn13.so

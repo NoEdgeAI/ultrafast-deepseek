@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+python3 test_pipe.py
+nv=/usr/local/cuda/bin/nvcc
+"$nv" -arch=sm_89 -O3 -std=c++17 --threads 2 -Xcompiler=-fPIC -c pipeline8.cu -o pipeline8.o
+"$nv" -arch=sm_89 --shared pipeline8.o wavecpu.o -o libpipe8.so -lpthread
+"$nv" -arch=sm_89 -O3 -std=c++17 pipe_test.cu pipeline8.o wavecpu.o -o pipe_test -lpthread
+

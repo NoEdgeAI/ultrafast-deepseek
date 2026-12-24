@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/q15"
+umask 077
+cmp -s ../../engine/linear/mx.cu base.cu
+python3 prepare.py
+nice -n 15 /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_89 --shared -Xcompiler=-fPIC -Xptxas=-v fast.cu -o libmx15.so
+sha256sum libmx15.so

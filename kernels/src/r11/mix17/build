@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "${ULTRAFAST_KERNEL_ROOT:-$PWD}/r11/mix17"
+nice -n 16 /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_89 --shared -Xcompiler=-fPIC -Xptxas=-v quick.cu -o libquick17.so
+sha256sum libquick17.so

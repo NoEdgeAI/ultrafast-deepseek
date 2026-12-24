@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+python3 newmx.py
+/usr/local/cuda/bin/nvcc -arch=sm_89 -std=c++17 --threads 2 -O3 --shared -Xcompiler=-fPIC --ptxas-options=-v mx9.cu -o libmx9.so 2>mx9.nvcc
+

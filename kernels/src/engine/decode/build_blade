@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+/usr/local/cuda/bin/nvcc -arch=sm_89 -O3 -Xcompiler=-fPIC -std=c++17 --shared blade.cu -o libblade.so
